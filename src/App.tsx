@@ -1187,7 +1187,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.1-dev.6'}
+                v{config?.appVersion || '1.5.1-dev.7'}
               </p>
             </div>
           </div>
@@ -1293,7 +1293,7 @@ export const App: React.FC = () => {
       </aside>
 
       {/* Right Content Column (ONLY this column scrolls) */}
-      <div className="flex-1 min-w-0 h-full overflow-y-auto flex flex-col relative z-10">
+      <div className="flex-1 min-w-0 h-full overflow-y-auto flex flex-col">
         {/* Compact Top Bar */}
         <header className="liquid-glass border-x-0 border-t-0 sticky top-0 z-20">
           <div className="max-w-6xl mx-auto px-6 py-3 flex flex-wrap items-center justify-end gap-2.5">
