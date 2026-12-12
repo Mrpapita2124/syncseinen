@@ -4818,6 +4818,48 @@ async function handleInterceptedGameLaunch(pid: number, exePath: string) {
   }
 }
 
+async function handleInterceptedGameExit(exePath: string) {
+  try {
+    if (!rcloneService) return
+    const cfg = loadConfig()
+    const normalizedExe = path.normalize(exePath).toLowerCase()
+    const entry = Object.entries(cfg.localMappings || {}).find(([, mapping]) => {
+      if (!mapping?.executablePath) return false
+      return path.normalize(mapping.executablePath).toLowerCase() === normalizedExe
+    })
+
+    if (!entry) return
+    const [syncId, mapping] = entry
+    if (!mapping.localPath || !fs.existsSync(mapping.localPath)) return
+
+    let metas: SyncMetadata[] = []
+    try {
+      metas = await rcloneService.listSyncMetadatas()
+    } catch {
+      metas = []
+    }
+    const meta = metas.find((m) => m.id === syncId)
+    if (!meta || !meta.isGameSave) return
+
+    showLaunchSyncWindow(`${meta.name} (Push)`)
+    await rcloneService.pushSync(syncId)
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('sync:progress', {
+        syncId,
+        syncName: meta.name,
+        operation: 'push',
+        phase: 'Completado',
+        current: 100,
+        total: 100,
+      })
+    }
+  } catch (err) {
+    console.error('Error pushing game save on exit:', err)
+  } finally {
+    closeLaunchSyncWindow()
+  }
+}
+
 function refreshGameExeWatcher() {
   stopGameExeWatcher()
   if (process.platform !== 'win32' || isQuitting) return
@@ -4925,6 +4967,7 @@ $seenPids = New-Object 'System.Collections.Generic.HashSet[int]'
 foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
   [void]$seenPids.Add($p.Id)
 }
+$watchedActive = New-Object 'System.Collections.Generic.Dictionary[int, string]'
 
 while ($true) {
   $currentPids = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -4936,6 +4979,7 @@ while ($true) {
       $exe = [SyncSeinenExeNative]::GetPath($procId)
       if ($exe -and $targetSet.Contains($exe)) {
         [void][SyncSeinenExeNative]::Suspend($procId)
+        $watchedActive[$procId] = $exe
         $payload = @{ event = 'launched'; pid = $procId; exePath = $exe } | ConvertTo-Json -Compress
         [Console]::Out.WriteLine($payload)
         [Console]::Out.Flush()
@@ -4943,6 +4987,19 @@ while ($true) {
     }
   }
   $seenPids.IntersectWith($currentPids)
+  $closedPids = New-Object 'System.Collections.Generic.List[int]'
+  foreach ($kv in $watchedActive.GetEnumerator()) {
+    if (-not $currentPids.Contains($kv.Key)) {
+      [void]$closedPids.Add($kv.Key)
+    }
+  }
+  foreach ($cpid in $closedPids) {
+    $cexe = $watchedActive[$cpid]
+    [void]$watchedActive.Remove($cpid)
+    $payload = @{ event = 'exited'; pid = $cpid; exePath = $cexe } | ConvertTo-Json -Compress
+    [Console]::Out.WriteLine($payload)
+    [Console]::Out.Flush()
+  }
   Start-Sleep -Milliseconds 150
 }
 `
@@ -4970,6 +5027,8 @@ while ($true) {
         const msg = JSON.parse(trimmed) as { event?: string; pid?: number; exePath?: string }
         if (msg.event === 'launched' && typeof msg.pid === 'number' && msg.exePath) {
           void handleInterceptedGameLaunch(msg.pid, msg.exePath)
+        } else if (msg.event === 'exited' && msg.exePath) {
+          void handleInterceptedGameExit(msg.exePath)
         }
       } catch {
         // ignore
