@@ -1,6 +1,6 @@
 {
   "name": "sync-seinen",
-  "version": "1.5.2-dev.3",
+  "version": "1.5.2-dev.4",
   "private": true,
   "description": "SyncSeinen",
   "main": "dist-electron/main.js",

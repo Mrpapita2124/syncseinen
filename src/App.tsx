@@ -1352,7 +1352,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.2-dev.3'}
+                v{config?.appVersion || '1.5.2-dev.4'}
               </p>
             </div>
           </div>
@@ -4232,75 +4232,73 @@ export const App: React.FC = () => {
                             )}
                           </div>
 
-                          {localMapping?.executablePath && (
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-                              <label className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-black/25 border border-white/10 cursor-pointer">
-                                <span className="text-xs font-semibold liquid-text-primary">
-                                  {tr('Auto Pull on launch', 'Pull automático al abrir')}
-                                </span>
-                                <button
-                                  type="button"
-                                  role="switch"
-                                  aria-checked={localMapping.autoPullOnLaunch !== false}
-                                  onClick={() =>
-                                    handleToggleGameAutoSync(
-                                      editingGameSync,
-                                      'autoPullOnLaunch',
-                                      localMapping.autoPullOnLaunch === false
-                                    )
-                                  }
-                                  className={`relative inline-flex h-5 w-9 flex-shrink-0 rounded-full transition-colors ${
-                                    localMapping.autoPullOnLaunch !== false
-                                      ? theme === 'flat-red'
-                                        ? 'bg-red-600'
-                                        : 'bg-sky-500'
-                                      : 'bg-white/20'
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+                            <label className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-black/25 border border-white/10 cursor-pointer">
+                              <span className="text-xs font-semibold liquid-text-primary">
+                                {tr('Auto Pull on launch', 'Pull automático al abrir')}
+                              </span>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={localMapping?.autoPullOnLaunch !== false}
+                                onClick={() =>
+                                  handleToggleGameAutoSync(
+                                    editingGameSync,
+                                    'autoPullOnLaunch',
+                                    localMapping?.autoPullOnLaunch === false
+                                  )
+                                }
+                                className={`relative inline-flex h-5 w-9 flex-shrink-0 rounded-full transition-colors ${
+                                  localMapping?.autoPullOnLaunch !== false
+                                    ? theme === 'flat-red'
+                                      ? 'bg-red-600'
+                                      : 'bg-sky-500'
+                                    : 'bg-white/20'
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
+                                    localMapping?.autoPullOnLaunch !== false
+                                      ? 'translate-x-4 ml-0.5'
+                                      : 'translate-x-0.5'
                                   }`}
-                                >
-                                  <span
-                                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
-                                      localMapping.autoPullOnLaunch !== false
-                                        ? 'translate-x-4 ml-0.5'
-                                        : 'translate-x-0.5'
-                                    }`}
-                                  />
-                                </button>
-                              </label>
+                                />
+                              </button>
+                            </label>
 
-                              <label className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-black/25 border border-white/10 cursor-pointer">
-                                <span className="text-xs font-semibold liquid-text-primary">
-                                  {tr('Auto Push on close', 'Push automático al cerrar')}
-                                </span>
-                                <button
-                                  type="button"
-                                  role="switch"
-                                  aria-checked={localMapping.autoPushOnExit !== false}
-                                  onClick={() =>
-                                    handleToggleGameAutoSync(
-                                      editingGameSync,
-                                      'autoPushOnExit',
-                                      localMapping.autoPushOnExit === false
-                                    )
-                                  }
-                                  className={`relative inline-flex h-5 w-9 flex-shrink-0 rounded-full transition-colors ${
-                                    localMapping.autoPushOnExit !== false
-                                      ? theme === 'flat-red'
-                                        ? 'bg-red-600'
-                                        : 'bg-emerald-500'
-                                      : 'bg-white/20'
+                            <label className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-black/25 border border-white/10 cursor-pointer">
+                              <span className="text-xs font-semibold liquid-text-primary">
+                                {tr('Auto Push on close', 'Push automático al cerrar')}
+                              </span>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={localMapping?.autoPushOnExit !== false}
+                                onClick={() =>
+                                  handleToggleGameAutoSync(
+                                    editingGameSync,
+                                    'autoPushOnExit',
+                                    localMapping?.autoPushOnExit === false
+                                  )
+                                }
+                                className={`relative inline-flex h-5 w-9 flex-shrink-0 rounded-full transition-colors ${
+                                  localMapping?.autoPushOnExit !== false
+                                    ? theme === 'flat-red'
+                                      ? 'bg-red-600'
+                                      : 'bg-emerald-500'
+                                    : 'bg-white/20'
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
+                                    localMapping?.autoPushOnExit !== false
+                                      ? 'translate-x-4 ml-0.5'
+                                      : 'translate-x-0.5'
                                   }`}
-                                >
-                                  <span
-                                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
-                                      localMapping.autoPushOnExit !== false
-                                        ? 'translate-x-4 ml-0.5'
-                                        : 'translate-x-0.5'
-                                    }`}
-                                  />
-                                </button>
-                              </label>
-                            </div>
-                          )}
+                                />
+                              </button>
+                            </label>
+                          </div>
                         </div>
                       )}
                     </div>

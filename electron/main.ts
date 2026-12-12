@@ -583,6 +583,8 @@ function loadConfig(): AppConfig {
       os.hostname() || (process.platform === 'linux' ? 'Dispositivo-Linux' : 'Dispositivo-Windows'),
     isConnected,
     connectedServices,
+    platform: process.platform,
+    appVersion: app.getVersion(),
     localMappings: {},
   }
   try {
@@ -594,6 +596,8 @@ function loadConfig(): AppConfig {
         ...parsed,
         isConnected,
         connectedServices,
+        platform: process.platform,
+        appVersion: app.getVersion(),
         localMappings: parsed.localMappings || {},
       }
     }
