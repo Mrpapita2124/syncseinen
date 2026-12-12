@@ -297,20 +297,29 @@ async function checkGitHubUpdates(): Promise<UpdateCheckResult> {
     let data: Record<string, unknown> | null = null
     if (useDevPreviews) {
       const list = (await fetchJsonFromUrl(
-        `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=15`
+        `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`
       )) as unknown as Array<Record<string, unknown>>
       if (Array.isArray(list)) {
-        data =
-          list.find(
-            (rel) =>
-              !rel.draft &&
-              Array.isArray(rel.assets) &&
-              (rel.assets as Array<{ name?: string }>).some((a) =>
-                (a.name || '').toLowerCase().endsWith('.exe')
-              )
-          ) ||
-          list.find((rel) => !rel.draft) ||
-          null
+        const candidates = list.filter(
+          (rel) =>
+            !rel.draft &&
+            Array.isArray(rel.assets) &&
+            (rel.assets as Array<{ name?: string }>).some((a) =>
+              (a.name || '').toLowerCase().endsWith('.exe')
+            )
+        )
+        const pool = candidates.length > 0 ? candidates : list.filter((rel) => !rel.draft)
+        for (const rel of pool) {
+          if (!data) {
+            data = rel
+            continue
+          }
+          const relVer = String(rel.tag_name || '').replace(/^v/i, '').trim()
+          const bestVer = String(data.tag_name || '').replace(/^v/i, '').trim()
+          if (isNewerSemver(relVer, bestVer)) {
+            data = rel
+          }
+        }
       }
     } else {
       data = await fetchJsonFromUrl(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`)

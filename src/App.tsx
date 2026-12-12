@@ -1352,7 +1352,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.1-dev.10'}
+                v{config?.appVersion || '1.5.2-dev.1'}
               </p>
             </div>
           </div>
