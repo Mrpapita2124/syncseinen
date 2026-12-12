@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   build-linux:
+    if: "!contains(github.ref_name, '-dev')"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

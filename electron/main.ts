@@ -57,6 +57,7 @@ export interface LocalSyncMapping {
   lastPulledAt?: string
   lastPushedAt?: string
   ignoredPaths?: string[]
+  executablePath?: string
 }
 
 export interface FolderEntryItem {
@@ -72,9 +73,11 @@ export interface AppConfig {
   connectedServices: Record<CloudProvider, boolean>
   rcloneVersion?: string
   appVersion?: string
+  platform?: string
   theme?: 'liquid' | 'flat-red' | 'material'
   closeBehavior?: 'tray' | 'quit'
   viewMode?: 'grid' | 'list'
+  updateChannel?: 'stable' | 'dev-previews'
   localMappings: Record<string, LocalSyncMapping>
 }
 
@@ -145,16 +148,41 @@ const PROVIDER_CONFIG: Record<
 }
 
 function isNewerSemver(latest: string, current: string): boolean {
-  const cleanLatest = latest.replace(/^v/i, '').trim().split('-')[0]
-  const cleanCurrent = current.replace(/^v/i, '').trim().split('-')[0]
-  const lParts = cleanLatest.split('.').map((n) => parseInt(n, 10) || 0)
-  const cParts = cleanCurrent.split('.').map((n) => parseInt(n, 10) || 0)
-  const len = Math.max(lParts.length, cParts.length)
+  const parseVer = (raw: string) => {
+    const cleaned = raw.replace(/^v/i, '').trim()
+    const [core, ...preParts] = cleaned.split('-')
+    const nums = core.split('.').map((n) => parseInt(n, 10) || 0)
+    const pre = preParts.join('-')
+    return { nums, pre }
+  }
+  const l = parseVer(latest)
+  const c = parseVer(current)
+  const len = Math.max(l.nums.length, c.nums.length)
   for (let i = 0; i < len; i++) {
-    const l = lParts[i] || 0
-    const c = cParts[i] || 0
-    if (l > c) return true
-    if (l < c) return false
+    const ln = l.nums[i] || 0
+    const cn = c.nums[i] || 0
+    if (ln > cn) return true
+    if (ln < cn) return false
+  }
+  if (!l.pre && c.pre) return true
+  if (l.pre && !c.pre) return false
+  if (l.pre && c.pre) {
+    const lp = l.pre.split('.')
+    const cp = c.pre.split('.')
+    const plen = Math.max(lp.length, cp.length)
+    for (let i = 0; i < plen; i++) {
+      const a = lp[i] || ''
+      const b = cp[i] || ''
+      const an = /^\d+$/.test(a) ? parseInt(a, 10) : null
+      const bn = /^\d+$/.test(b) ? parseInt(b, 10) : null
+      if (an !== null && bn !== null) {
+        if (an > bn) return true
+        if (an < bn) return false
+      } else {
+        if (a > b) return true
+        if (a < b) return false
+      }
+    }
   }
   return false
 }
@@ -260,10 +288,36 @@ function downloadFileWithProgress(
 
 async function checkGitHubUpdates(): Promise<UpdateCheckResult> {
   const currentVersion = app.getVersion()
+  const cfg = loadConfig()
+  const useDevPreviews = process.platform === 'win32' && cfg.updateChannel === 'dev-previews'
+
   try {
-    const data = await fetchJsonFromUrl(
-      `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`
-    )
+    let data: Record<string, unknown> | null = null
+    if (useDevPreviews) {
+      const list = (await fetchJsonFromUrl(
+        `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=15`
+      )) as unknown as Array<Record<string, unknown>>
+      if (Array.isArray(list)) {
+        data =
+          list.find(
+            (rel) =>
+              !rel.draft &&
+              Array.isArray(rel.assets) &&
+              (rel.assets as Array<{ name?: string }>).some((a) =>
+                (a.name || '').toLowerCase().endsWith('.exe')
+              )
+          ) ||
+          list.find((rel) => !rel.draft) ||
+          null
+      }
+    } else {
+      data = await fetchJsonFromUrl(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`)
+    }
+
+    if (!data) {
+      throw new Error('No release found')
+    }
+
     const tagName = String(data.tag_name || '')
     const latestVersion = tagName.replace(/^v/i, '').trim() || currentVersion
     const hasUpdate = isNewerSemver(latestVersion, currentVersion)
@@ -4126,6 +4180,8 @@ process.env.VITE_PUBLIC = app.isPackaged ? process.env.DIST : path.join(process.
 let win: BrowserWindow | null = null
 let tray: Tray | null = null
 let trayMenuWin: BrowserWindow | null = null
+let launchSyncWin: BrowserWindow | null = null
+let gameExeWatcherProc: ChildProcess | null = null
 let isQuitting = false
 let rcloneService: RcloneSyncService | null = null
 
@@ -4167,6 +4223,8 @@ function showMainWindow() {
 
 function quitAppCompletely() {
   isQuitting = true
+  stopGameExeWatcher()
+  closeLaunchSyncWindow()
   try {
     if (trayMenuWin && !trayMenuWin.isDestroyed()) {
       trayMenuWin.destroy()
@@ -4503,6 +4561,419 @@ function updateTrayMenuWindowTheme(theme: 'liquid' | 'flat-red' | 'material') {
   }
 }
 
+function buildLaunchSyncHtml(
+  gameName: string,
+  theme: 'liquid' | 'flat-red' | 'material'
+): string {
+  const palette =
+    theme === 'flat-red'
+      ? {
+          bg: 'rgba(16, 16, 20, 0.96)',
+          border: 'rgba(239, 68, 68, 0.5)',
+          bar: 'linear-gradient(90deg, #dc2626, #f87171)',
+          accent: '#f87171',
+        }
+      : theme === 'material'
+        ? {
+            bg: 'rgba(36, 16, 43, 0.96)',
+            border: 'rgba(207, 159, 255, 0.45)',
+            bar: 'linear-gradient(90deg, #cf9fff, #ff9e9d)',
+            accent: '#cf9fff',
+          }
+        : {
+            bg: 'rgba(10, 16, 32, 0.92)',
+            border: 'rgba(56, 189, 248, 0.4)',
+            bar: 'linear-gradient(90deg, #6366f1, #38bdf8, #34d399)',
+            accent: '#38bdf8',
+          }
+  const safeName = gameName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    user-select: none;
+  }
+  .box {
+    width: 100%;
+    height: 100%;
+    border-radius: 18px;
+    background: ${palette.bg};
+    border: 1px solid ${palette.border};
+    backdrop-filter: blur(22px);
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 10px;
+    box-shadow: 0 18px 45px rgba(0, 0, 0, 0.6);
+    color: #f8fafc;
+  }
+  .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .title {
+    font-size: 13px;
+    font-weight: 800;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pct {
+    font-size: 12px;
+    font-weight: 800;
+    font-family: Consolas, monospace;
+    color: ${palette.accent};
+    flex-shrink: 0;
+  }
+  .track {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+  }
+  .fill {
+    height: 100%;
+    width: 12%;
+    border-radius: 999px;
+    background: ${palette.bar};
+    transition: width 180ms ease;
+  }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="top">
+      <div class="title" id="gameName">SyncSeinen &bull; ${safeName}</div>
+      <div class="pct" id="pct">0%</div>
+    </div>
+    <div class="track">
+      <div class="fill" id="fill"></div>
+    </div>
+  </div>
+  <script>
+    window.updateLaunchProgress = function(percent) {
+      var p = Math.max(5, Math.min(100, Number(percent) || 0));
+      document.getElementById('fill').style.width = p + '%';
+      document.getElementById('pct').textContent = Math.round(p) + '%';
+    };
+  </script>
+</body>
+</html>`
+}
+
+function showLaunchSyncWindow(gameName: string) {
+  closeLaunchSyncWindow()
+  const cfg = loadConfig()
+  const theme = cfg.theme === 'flat-red' ? 'flat-red' : cfg.theme === 'material' ? 'material' : 'liquid'
+
+  launchSyncWin = new BrowserWindow({
+    width: 380,
+    height: 86,
+    center: true,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: true,
+    show: false,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+
+  const html = buildLaunchSyncHtml(gameName, theme)
+  launchSyncWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+  launchSyncWin.once('ready-to-show', () => {
+    if (launchSyncWin && !launchSyncWin.isDestroyed()) {
+      launchSyncWin.center()
+      launchSyncWin.show()
+    }
+  })
+}
+
+function updateLaunchSyncProgress(progress: SyncProgressEvent) {
+  if (launchSyncWin && !launchSyncWin.isDestroyed()) {
+    const pct = Math.max(5, Math.min(100, Number(progress.current) || 0))
+    launchSyncWin.webContents
+      .executeJavaScript(`window.updateLaunchProgress && window.updateLaunchProgress(${pct})`)
+      .catch(() => {})
+  }
+}
+
+function closeLaunchSyncWindow() {
+  try {
+    if (launchSyncWin && !launchSyncWin.isDestroyed()) {
+      launchSyncWin.destroy()
+    }
+  } catch {
+    // ignore
+  }
+  launchSyncWin = null
+}
+
+function stopGameExeWatcher() {
+  if (gameExeWatcherProc) {
+    try {
+      gameExeWatcherProc.stdin?.end()
+      gameExeWatcherProc.kill()
+    } catch {
+      // ignore
+    }
+    gameExeWatcherProc = null
+  }
+}
+
+async function handleInterceptedGameLaunch(pid: number, exePath: string) {
+  const resumeTarget = () => {
+    try {
+      if (gameExeWatcherProc && !gameExeWatcherProc.killed && gameExeWatcherProc.stdin?.writable) {
+        gameExeWatcherProc.stdin.write(`RESUME ${pid}\n`)
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  try {
+    if (!rcloneService) {
+      resumeTarget()
+      return
+    }
+    const cfg = loadConfig()
+    const normalizedExe = path.normalize(exePath).toLowerCase()
+    const entry = Object.entries(cfg.localMappings || {}).find(([, mapping]) => {
+      if (!mapping?.executablePath) return false
+      return path.normalize(mapping.executablePath).toLowerCase() === normalizedExe
+    })
+
+    if (!entry) {
+      resumeTarget()
+      return
+    }
+
+    const [syncId, mapping] = entry
+    let metas: SyncMetadata[] = []
+    try {
+      metas = await rcloneService.listSyncMetadatas()
+    } catch {
+      metas = []
+    }
+    const meta = metas.find((m) => m.id === syncId)
+    if (!meta || !meta.isGameSave) {
+      resumeTarget()
+      return
+    }
+
+    const currentDev = (cfg.deviceName || '').trim()
+    const lastPushDev = (meta.lastPushedByDevice || meta.createdByDevice || '').trim()
+    const pushedMs = meta.lastPushedAt ? Date.parse(meta.lastPushedAt) : NaN
+    const pulledMs = mapping.lastPulledAt ? Date.parse(mapping.lastPulledAt) : NaN
+
+    const needsPull =
+      Boolean(currentDev && lastPushDev && currentDev !== lastPushDev) &&
+      (Number.isNaN(pulledMs) || (!Number.isNaN(pushedMs) && pulledMs < pushedMs))
+
+    if (!needsPull) {
+      resumeTarget()
+      return
+    }
+
+    showLaunchSyncWindow(meta.name)
+    await rcloneService.pullSync(syncId)
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('sync:progress', {
+        syncId,
+        syncName: meta.name,
+        operation: 'pull',
+        phase: 'Completado',
+        current: 100,
+        total: 100,
+      })
+    }
+  } catch (err) {
+    console.error('Error intercepting game launch:', err)
+  } finally {
+    closeLaunchSyncWindow()
+    resumeTarget()
+  }
+}
+
+function refreshGameExeWatcher() {
+  stopGameExeWatcher()
+  if (process.platform !== 'win32' || isQuitting) return
+
+  const cfg = loadConfig()
+  const watchedPaths = Array.from(
+    new Set(
+      Object.values(cfg.localMappings || {})
+        .map((m) => (m?.executablePath ? path.normalize(m.executablePath).toLowerCase() : ''))
+        .filter(Boolean)
+    )
+  )
+
+  if (watchedPaths.length === 0) return
+
+  const pathsJson = JSON.stringify(watchedPaths)
+  const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @"
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class SyncSeinenExeNative {
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool CloseHandle(IntPtr h);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  public static extern bool QueryFullProcessImageName(IntPtr hProcess, int flags, StringBuilder exeName, ref int size);
+
+  [DllImport("ntdll.dll")]
+  public static extern int NtSuspendProcess(IntPtr processHandle);
+
+  [DllImport("ntdll.dll")]
+  public static extern int NtResumeProcess(IntPtr processHandle);
+
+  public static string GetPath(int pid) {
+    IntPtr h = OpenProcess(0x1000, false, pid);
+    if (h == IntPtr.Zero) return null;
+    try {
+      StringBuilder sb = new StringBuilder(1024);
+      int sz = sb.Capacity;
+      if (QueryFullProcessImageName(h, 0, sb, ref sz)) {
+        return sb.ToString(0, sz);
+      }
+      return null;
+    } finally {
+      CloseHandle(h);
+    }
+  }
+
+  public static bool Suspend(int pid) {
+    IntPtr h = OpenProcess(0x0800, false, pid);
+    if (h == IntPtr.Zero) return false;
+    try {
+      return NtSuspendProcess(h) == 0;
+    } finally {
+      CloseHandle(h);
+    }
+  }
+
+  public static bool Resume(int pid) {
+    IntPtr h = OpenProcess(0x0800, false, pid);
+    if (h == IntPtr.Zero) return false;
+    try {
+      return NtResumeProcess(h) == 0;
+    } finally {
+      CloseHandle(h);
+    }
+  }
+}
+"@
+
+$targets = ConvertFrom-Json '${pathsJson.replace(/'/g, "''")}'
+$targetSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($t in $targets) { [void]$targetSet.Add($t) }
+
+$seenPids = New-Object 'System.Collections.Generic.HashSet[int]'
+foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+  [void]$seenPids.Add($p.Id)
+}
+
+$readTask = [Console]::In.ReadLineAsync()
+
+while ($true) {
+  while ($readTask.IsCompleted) {
+    $line = $readTask.Result
+    if ($null -eq $line) { exit 0 }
+    if ($line -match '^RESUME\\s+(\\d+)$') {
+      $rpid = [int]$Matches[1]
+      [void][SyncSeinenExeNative]::Resume($rpid)
+    }
+    $readTask = [Console]::In.ReadLineAsync()
+  }
+
+  $currentPids = New-Object 'System.Collections.Generic.HashSet[int]'
+  foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+    $pid = $p.Id
+    [void]$currentPids.Add($pid)
+    if (-not $seenPids.Contains($pid)) {
+      [void]$seenPids.Add($pid)
+      $exe = [SyncSeinenExeNative]::GetPath($pid)
+      if ($exe -and $targetSet.Contains($exe)) {
+        [void][SyncSeinenExeNative]::Suspend($pid)
+        $payload = @{ event = 'launched'; pid = $pid; exePath = $exe } | ConvertTo-Json -Compress
+        [Console]::Out.WriteLine($payload)
+        [Console]::Out.Flush()
+      }
+    }
+  }
+  $seenPids.IntersectWith($currentPids)
+  Start-Sleep -Milliseconds 180
+}
+`
+
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64')
+  const proc = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+    {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    }
+  )
+  gameExeWatcherProc = proc
+
+  let stdoutBuf = ''
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    stdoutBuf += chunk.toString('utf8')
+    const lines = stdoutBuf.split(/\r?\n/)
+    stdoutBuf = lines.pop() || ''
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        const msg = JSON.parse(trimmed) as { event?: string; pid?: number; exePath?: string }
+        if (msg.event === 'launched' && typeof msg.pid === 'number' && msg.exePath) {
+          void handleInterceptedGameLaunch(msg.pid, msg.exePath)
+        }
+      } catch {
+        // ignore
+      }
+    }
+  })
+
+  proc.on('exit', () => {
+    if (gameExeWatcherProc === proc) {
+      gameExeWatcherProc = null
+    }
+  })
+}
+
 function showCustomTrayMenu() {
   const menuWin = ensureTrayMenuWindow()
   const cfg = loadConfig()
@@ -4592,6 +5063,7 @@ function createWindow() {
     if (win && !win.isDestroyed()) {
       win.webContents.send('sync:progress', progress)
     }
+    updateLaunchSyncProgress(progress)
   })
 
   if (process.env.VITE_DEV_SERVER_URL) {
@@ -4634,6 +5106,7 @@ if (process.platform === 'win32') {
 app.whenReady().then(() => {
   createWindow()
   createTray()
+  refreshGameExeWatcher()
 
   ipcMain.on('tray-menu:action', (_e, action: string) => {
     handleTrayMenuAction(action)
@@ -4642,6 +5115,11 @@ app.whenReady().then(() => {
   ipcMain.handle('config:get', async () => {
     const cfg = loadConfig()
     cfg.appVersion = app.getVersion()
+    cfg.platform = process.platform
+    cfg.updateChannel =
+      process.platform === 'win32' && cfg.updateChannel === 'dev-previews'
+        ? 'dev-previews'
+        : 'stable'
     try {
       cfg.rcloneVersion = await rcloneService!.getVersion()
     } catch {
@@ -4663,8 +5141,9 @@ app.whenReady().then(() => {
       _e,
       prefs: {
         viewMode?: 'grid' | 'list'
-        theme?: 'liquid' | 'flat-red' | 'material' | 'material'
+        theme?: 'liquid' | 'flat-red' | 'material'
         closeBehavior?: 'tray' | 'quit'
+        updateChannel?: 'stable' | 'dev-previews'
       }
     ) => {
       const cfg = loadConfig()
@@ -4674,7 +5153,54 @@ app.whenReady().then(() => {
         updateTrayMenuWindowTheme(prefs.theme)
       }
       if (prefs.closeBehavior) cfg.closeBehavior = prefs.closeBehavior
+      if (prefs.updateChannel && process.platform === 'win32') {
+        cfg.updateChannel = prefs.updateChannel === 'dev-previews' ? 'dev-previews' : 'stable'
+      }
       saveConfig(cfg)
+      cfg.appVersion = app.getVersion()
+      cfg.platform = process.platform
+      return cfg
+    }
+  )
+
+  ipcMain.handle('dialog:pickGameExecutable', async () => {
+    if (!win) return null
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Seleccionar ejecutable del juego (.exe)',
+      filters: [
+        {
+          name: 'Executables',
+          extensions: ['exe'],
+        },
+      ],
+      properties: ['openFile'],
+    })
+    if (result.canceled || result.filePaths.length === 0) return null
+    return result.filePaths[0]
+  })
+
+  ipcMain.handle(
+    'sync:setGameExecutable',
+    async (_e, syncId: string, executablePath: string | null) => {
+      const cfg = loadConfig()
+      const mapping = cfg.localMappings[syncId]
+      if (!mapping) {
+        throw new Error('Primero vincula la carpeta local de este juego en esta PC.')
+      }
+      if (executablePath && executablePath.trim()) {
+        cfg.localMappings[syncId] = {
+          ...mapping,
+          executablePath: executablePath.trim(),
+        }
+      } else {
+        const updated = { ...mapping }
+        delete updated.executablePath
+        cfg.localMappings[syncId] = updated
+      }
+      saveConfig(cfg)
+      refreshGameExeWatcher()
+      cfg.appVersion = app.getVersion()
+      cfg.platform = process.platform
       return cfg
     }
   )
@@ -4734,58 +5260,124 @@ app.whenReady().then(() => {
     const cleanQuery = (query || '').trim()
     if (!cleanQuery) return []
 
-    const ddgHeaders = {
+    const browserHeaders = {
       'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      Accept: '*/*',
-      'Accept-Language': 'es-MX,es;q=0.9,en;q=0.8',
-      Referer: 'https://duckduckgo.com/',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9,es;q=0.8',
     }
-
     const encoded = encodeURIComponent(cleanQuery)
-    const tokenRes = await fetch(`https://duckduckgo.com/?q=${encoded}&iax=images&ia=images`, {
-      headers: ddgHeaders,
-    })
-    if (!tokenRes.ok) {
-      throw new Error(`No se pudo conectar con DuckDuckGo Images (HTTP ${tokenRes.status})`)
-    }
-    const tokenHtml = await tokenRes.text()
-    const vqdMatch = tokenHtml.match(/vqd=['"]?([\d-]+)['"]?/)
-    if (!vqdMatch || !vqdMatch[1]) {
-      throw new Error('No se pudo obtener el token de búsqueda de DuckDuckGo Images.')
+
+    // 1. Intentar DuckDuckGo Images (si no bloquea con 403 / 202)
+    try {
+      const ddgHeaders = {
+        ...browserHeaders,
+        Accept: '*/*',
+        Referer: 'https://duckduckgo.com/',
+      }
+      const tokenRes = await fetch(`https://duckduckgo.com/?q=${encoded}&iax=images&ia=images`, {
+        headers: ddgHeaders,
+      })
+      if (tokenRes.ok) {
+        const tokenHtml = await tokenRes.text()
+        const vqdMatch = tokenHtml.match(/vqd=['"]?([\d-]+)['"]?/)
+        if (vqdMatch && vqdMatch[1]) {
+          const apiRes = await fetch(
+            `https://duckduckgo.com/i.js?l=us-en&o=json&q=${encoded}&vqd=${vqdMatch[1]}&f=,,,,,&p=1`,
+            { headers: ddgHeaders }
+          )
+          if (apiRes.status === 200) {
+            const data = (await apiRes.json()) as {
+              results?: Array<{
+                title?: string
+                image?: string
+                thumbnail?: string
+                width?: number
+                height?: number
+              }>
+            }
+            const rawResults = Array.isArray(data.results) ? data.results : []
+            const mapped = rawResults
+              .filter((item) => item && (item.thumbnail || item.image))
+              .slice(0, 60)
+              .map((item, idx) => ({
+                id: `${idx}-${item.thumbnail || item.image}`,
+                title: item.title || cleanQuery,
+                thumbnail: item.thumbnail || item.image || '',
+                image: item.image || item.thumbnail || '',
+                width: item.width || 0,
+                height: item.height || 0,
+              }))
+            if (mapped.length > 0) return mapped
+          }
+        }
+      }
+    } catch {
+      // Continuar con el fallback de Bing Images
     }
 
-    const vqd = vqdMatch[1]
-    const apiRes = await fetch(
-      `https://duckduckgo.com/i.js?l=us-en&o=json&q=${encoded}&vqd=${vqd}&f=,,,,,&p=1`,
-      { headers: ddgHeaders }
+    // 2. Fallback a Bing Images cuando DuckDuckGo devuelve 403 / 202 o bloquea la petición
+    const bingRes = await fetch(
+      `https://www.bing.com/images/async?q=${encoded}&first=1&count=60&adlt=moderate`,
+      {
+        headers: {
+          ...browserHeaders,
+          Referer: 'https://www.bing.com/',
+        },
+      }
     )
-    if (!apiRes.ok) {
-      throw new Error(`Error al consultar resultados en DuckDuckGo Images (HTTP ${apiRes.status})`)
+    if (!bingRes.ok) {
+      throw new Error(`No se pudieron obtener resultados de imágenes (HTTP ${bingRes.status})`)
     }
 
-    const data = (await apiRes.json()) as {
-      results?: Array<{
-        title?: string
-        image?: string
-        thumbnail?: string
-        width?: number
-        height?: number
-      }>
+    const bingHtml = await bingRes.text()
+    const decodeHtml = (s: string) =>
+      s
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+
+    const results: Array<{
+      id: string
+      title: string
+      thumbnail: string
+      image: string
+      width: number
+      height: number
+    }> = []
+
+    const seen = new Set<string>()
+    for (const match of bingHtml.matchAll(/m="(\{[^"]+\})"/g)) {
+      if (results.length >= 60) break
+      try {
+        const parsed = JSON.parse(match[1].replace(/&quot;/g, '"')) as {
+          murl?: string
+          turl?: string
+          t?: string
+        }
+        const image = parsed.murl ? decodeHtml(parsed.murl) : ''
+        const thumbnail = parsed.turl ? decodeHtml(parsed.turl) : ''
+        const title = parsed.t ? decodeHtml(parsed.t) : cleanQuery
+        if (!image && !thumbnail) continue
+        const key = image || thumbnail
+        if (seen.has(key)) continue
+        seen.add(key)
+        results.push({
+          id: `${results.length}-${key}`,
+          title,
+          thumbnail: thumbnail || image,
+          image: image || thumbnail,
+          width: 0,
+          height: 0,
+        })
+      } catch {
+        // Ignorar entradas malformadas
+      }
     }
 
-    const rawResults = Array.isArray(data.results) ? data.results : []
-    return rawResults
-      .filter((item) => item && (item.thumbnail || item.image))
-      .slice(0, 60)
-      .map((item, idx) => ({
-        id: `${idx}-${item.thumbnail || item.image}`,
-        title: item.title || cleanQuery,
-        thumbnail: item.thumbnail || item.image || '',
-        image: item.image || item.thumbnail || '',
-        width: item.width || 0,
-        height: item.height || 0,
-      }))
+    return results
   })
 
   const downloadImageAsDataUrl = async (params: {
@@ -5056,11 +5648,13 @@ app.whenReady().then(() => {
     const cfg = loadConfig()
     delete cfg.localMappings[syncId]
     saveConfig(cfg)
+    refreshGameExeWatcher()
     return cfg
   })
 
   ipcMain.handle('sync:deleteMetadata', async (_e, syncId: string) => {
     await rcloneService!.deleteSyncMetadata(syncId)
+    refreshGameExeWatcher()
     return loadConfig()
   })
 

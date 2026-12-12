@@ -45,6 +45,7 @@ export interface LocalSyncMapping {
   lastPulledAt?: string
   lastPushedAt?: string
   ignoredPaths?: string[]
+  executablePath?: string
 }
 
 export interface FolderEntryItem {
@@ -60,9 +61,11 @@ export interface AppConfig {
   connectedServices: Record<CloudProvider, boolean>
   rcloneVersion?: string
   appVersion?: string
+  platform?: string
   theme?: 'liquid' | 'flat-red' | 'material'
   closeBehavior?: 'tray' | 'quit'
   viewMode?: 'grid' | 'list'
+  updateChannel?: 'stable' | 'dev-previews'
   localMappings: Record<string, LocalSyncMapping>
 }
 
@@ -116,7 +119,10 @@ export interface SyncApi {
     viewMode?: 'grid' | 'list'
     theme?: 'liquid' | 'flat-red' | 'material'
     closeBehavior?: 'tray' | 'quit'
+    updateChannel?: 'stable' | 'dev-previews'
   }) => Promise<AppConfig>
+  pickGameExecutable: () => Promise<string | null>
+  setGameExecutable: (syncId: string, executablePath: string | null) => Promise<AppConfig>
   checkForUpdates: () => Promise<UpdateCheckResult>
   downloadAndInstallUpdate: (params: {
     downloadUrl: string

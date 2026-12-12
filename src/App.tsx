@@ -144,6 +144,7 @@ export const App: React.FC = () => {
   const [activeSection, setActiveSection] = useState<'files' | 'games'>('files')
   const [theme, setTheme] = useState<'liquid' | 'flat-red' | 'material'>('liquid')
   const [closeBehavior, setCloseBehavior] = useState<'tray' | 'quit'>('tray')
+  const [updateChannel, setUpdateChannel] = useState<'stable' | 'dev-previews'>('stable')
   const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false)
@@ -263,6 +264,11 @@ export const App: React.FC = () => {
         if (cfg.closeBehavior === 'tray' || cfg.closeBehavior === 'quit') {
           setCloseBehavior(cfg.closeBehavior)
         }
+        if (cfg.platform === 'win32' && cfg.updateChannel === 'dev-previews') {
+          setUpdateChannel('dev-previews')
+        } else {
+          setUpdateChannel('stable')
+        }
 
         const anyConnected =
           cfg.isConnected ||
@@ -300,6 +306,70 @@ export const App: React.FC = () => {
     setTheme(nextTheme)
     const updated = await window.syncApi.setPreferences({ theme: nextTheme })
     setConfig(updated)
+  }
+
+  const handleChangeUpdateChannel = async (nextChannel: 'stable' | 'dev-previews') => {
+    if (config?.platform !== 'win32') return
+    setUpdateChannel(nextChannel)
+    const updated = await window.syncApi.setPreferences({ updateChannel: nextChannel })
+    setConfig(updated)
+    try {
+      const res = await window.syncApi.checkForUpdates()
+      if (res && res.hasUpdate) {
+        setUpdateInfo(res)
+        setIsUpdateModalOpen(true)
+      } else {
+        setUpdateInfo(null)
+        showBanner(
+          'success',
+          nextChannel === 'dev-previews'
+            ? tr('Switched to Dev Previews channel (already up to date).', 'Cambiado al canal Dev Previews (ya estás al día).')
+            : tr('Switched to Stable channel (already up to date).', 'Cambiado al canal Estable (ya estás al día).')
+        )
+      }
+    } catch {
+      // ignore check error
+    }
+  }
+
+  const handlePickGameExecutable = async (sync: SyncMetadata) => {
+    const exePath = await window.syncApi.pickGameExecutable()
+    if (!exePath) return
+    try {
+      const updated = await window.syncApi.setGameExecutable(sync.id, exePath)
+      setConfig(updated)
+      showBanner(
+        'success',
+        tr(
+          `Executable attached to "${sync.name}".`,
+          `Ejecutable adjuntado a "${sync.name}".`
+        )
+      )
+    } catch (err: unknown) {
+      showBanner(
+        'error',
+        err instanceof Error ? err.message : tr('Could not attach executable.', 'No se pudo adjuntar el ejecutable.')
+      )
+    }
+  }
+
+  const handleRemoveGameExecutable = async (sync: SyncMetadata) => {
+    try {
+      const updated = await window.syncApi.setGameExecutable(sync.id, null)
+      setConfig(updated)
+      showBanner(
+        'success',
+        tr(
+          `Executable removed from "${sync.name}".`,
+          `Ejecutable eliminado de "${sync.name}".`
+        )
+      )
+    } catch (err: unknown) {
+      showBanner(
+        'error',
+        err instanceof Error ? err.message : tr('Could not remove executable.', 'No se pudo quitar el ejecutable.')
+      )
+    }
   }
 
   const handleChangeCloseBehavior = async (nextBehavior: 'tray' | 'quit') => {
@@ -1095,7 +1165,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.0'}
+                v{config?.appVersion || '1.5.1-dev.1'}
               </p>
             </div>
           </div>
@@ -2135,6 +2205,62 @@ export const App: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {config?.platform === 'win32' && (
+                <>
+                  <div
+                    className={`border-t ${
+                      theme === 'flat-red' ? 'border-zinc-800' : 'border-white/10'
+                    }`}
+                  />
+
+                  <div className="space-y-2.5">
+                    <span className="block text-xs font-extrabold uppercase tracking-wider liquid-text-primary">
+                      {tr('4. Update channel (Windows only)', '4. Canal de actualizaciones (Solo Windows)')}
+                    </span>
+                    <p className="text-xs liquid-text-muted">
+                      {tr(
+                        'Choose whether SyncSeinen updates only on Stable releases or also receives Dev Previews:',
+                        'Elige si SyncSeinen se actualiza solo en versiones Estables o también recibe Dev Previews:'
+                      )}
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleChangeUpdateChannel('stable')}
+                        className={`px-4 py-2.5 rounded-2xl text-xs font-bold flex items-center justify-between transition ${
+                          updateChannel === 'stable'
+                            ? theme === 'flat-red'
+                              ? 'bg-red-600 text-white border border-red-500'
+                              : 'liquid-glass-sub text-sky-400 border border-sky-400/50'
+                            : theme === 'flat-red'
+                              ? 'bg-[#18181c] text-zinc-300 border border-zinc-800 hover:border-red-500/60 hover:text-white'
+                              : 'liquid-glass-sub liquid-text-secondary hover:bg-white/10'
+                        }`}
+                      >
+                        <span>{tr('Stable releases', 'Versiones estables')}</span>
+                        {updateChannel === 'stable' && <Check className="w-4 h-4" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeUpdateChannel('dev-previews')}
+                        className={`px-4 py-2.5 rounded-2xl text-xs font-bold flex items-center justify-between transition ${
+                          updateChannel === 'dev-previews'
+                            ? theme === 'flat-red'
+                              ? 'bg-red-600 text-white border border-red-500'
+                            : 'liquid-glass-sub text-amber-400 border border-amber-400/50'
+                            : theme === 'flat-red'
+                              ? 'bg-[#18181c] text-zinc-300 border border-zinc-800 hover:border-red-500/60 hover:text-white'
+                              : 'liquid-glass-sub liquid-text-secondary hover:bg-white/10'
+                        }`}
+                      >
+                        <span>Dev Previews</span>
+                        {updateChannel === 'dev-previews' && <Check className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
 
             <div
@@ -2399,6 +2525,45 @@ export const App: React.FC = () => {
                           {tr('Unlink from this PC', 'Desvincular de esta PC')}
                         </button>
                       </div>
+
+                      {editingGameSync.isGameSave && config?.platform === 'win32' && (
+                        <div className="pt-4 border-t border-white/10 space-y-2.5">
+                          <span className="liquid-text-muted block text-[11px] font-semibold uppercase tracking-wider">
+                            {tr('Game Executable (Auto-sync before launch)', 'Ejecutable del juego (Sincronizar antes de abrir)')}
+                          </span>
+                          <div className="flex items-center gap-2 text-xs min-w-0 bg-black/25 rounded-xl px-3 py-2.5 border border-white/10">
+                            <Rocket className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                            <code className="liquid-text-primary font-mono break-all">
+                              {localMapping?.executablePath ||
+                                tr('No executable attached', 'Sin ejecutable adjunto')}
+                            </code>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handlePickGameExecutable(editingGameSync)}
+                              disabled={Boolean(busyAction)}
+                              className="px-4 py-2 rounded-xl liquid-glass hover:bg-white/10 liquid-text-primary text-xs font-bold flex items-center gap-1.5 transition"
+                            >
+                              <Rocket className="w-4 h-4 text-emerald-400" />
+                              {localMapping?.executablePath
+                                ? tr('Change .exe', 'Cambiar .exe')
+                                : tr('Attach .exe', 'Adjuntar .exe')}
+                            </button>
+                            {localMapping?.executablePath && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveGameExecutable(editingGameSync)}
+                                disabled={Boolean(busyAction)}
+                                className="px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-rose-400 text-xs font-bold flex items-center gap-1.5 transition"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                                {tr('Remove .exe', 'Eliminar .exe')}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ) : autoMatch ? (
                     <div className="liquid-glass-sub rounded-2xl p-5 space-y-3 border border-emerald-400/35">

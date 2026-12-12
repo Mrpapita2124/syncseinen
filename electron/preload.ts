@@ -7,7 +7,11 @@ contextBridge.exposeInMainWorld('syncApi', {
     viewMode?: 'grid' | 'list'
     theme?: 'liquid' | 'flat-red' | 'material'
     closeBehavior?: 'tray' | 'quit'
+    updateChannel?: 'stable' | 'dev-previews'
   }) => ipcRenderer.invoke('config:setPreferences', prefs),
+  pickGameExecutable: () => ipcRenderer.invoke('dialog:pickGameExecutable'),
+  setGameExecutable: (syncId: string, executablePath: string | null) =>
+    ipcRenderer.invoke('sync:setGameExecutable', syncId, executablePath),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   downloadAndInstallUpdate: (params: { downloadUrl: string; assetName: string }) =>
     ipcRenderer.invoke('update:downloadAndInstall', params),
