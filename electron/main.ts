@@ -4813,6 +4813,9 @@ async function handleInterceptedGameLaunch(pid: number, exePath: string) {
   } catch (err) {
     console.error('Error intercepting game launch:', err)
   } finally {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('sync:progress', null)
+    }
     closeLaunchSyncWindow()
     resumeTarget()
   }
@@ -4856,6 +4859,9 @@ async function handleInterceptedGameExit(exePath: string) {
   } catch (err) {
     console.error('Error pushing game save on exit:', err)
   } finally {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('sync:progress', null)
+    }
     closeLaunchSyncWindow()
   }
 }

@@ -239,6 +239,12 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const unsubscribeProgress = window.syncApi.onProgress((ev) => {
+      if (!ev) {
+        setProgress(null)
+        window.syncApi.getConfig().then((cfg) => setConfig(cfg)).catch(() => {})
+        refreshMetadatas().catch(() => {})
+        return
+      }
       setProgress(ev)
     })
     const unsubscribeUpdate = window.syncApi.onUpdateProgress((ev) => {
@@ -1165,7 +1171,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.1-dev.4'}
+                v{config?.appVersion || '1.5.1-dev.5'}
               </p>
             </div>
           </div>
