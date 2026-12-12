@@ -156,7 +156,9 @@ export const App: React.FC = () => {
   const [scanningGames, setScanningGames] = useState(false)
   const [detectedGames, setDetectedGames] = useState<DetectedGameSaveItem[]>([])
   const [gameSearchQuery, setGameSearchQuery] = useState('')
-  const [gameScannerSourceFilter, setGameScannerSourceFilter] = useState<'all' | 'pc' | 'emulators'>('all')
+  const [gameScannerSourceFilter, setGameScannerSourceFilter] = useState<'all' | 'pc' | 'emulators' | 'cloud'>('all')
+  const [isCloudSyncsModalOpen, setIsCloudSyncsModalOpen] = useState(false)
+  const [cloudSyncSearchQuery, setCloudSyncSearchQuery] = useState('')
   const [selectedGameIds, setSelectedGameIds] = useState<string[]>([])
   const [gameProviderChoices, setGameProviderChoices] = useState<Record<string, CloudProvider>>({})
   const [syncingGameId, setSyncingGameId] = useState<string | null>(null)
@@ -588,21 +590,38 @@ export const App: React.FC = () => {
 
         setSyncingGameId(game.id)
         try {
-          const { config: updatedCfg } = await window.syncApi.createGameSaveSync({
-            provider: chosenProvider,
-            name: game.name,
-            localPath: game.localPath,
-            ignoredPaths: game.ignoredPaths,
-            coverUrl: game.coverUrl || null,
-            thumbUrl: game.thumbUrl || null,
-            emulatorName: game.emulatorName || null,
-            systemName: game.systemName || null,
-          })
-          setConfig(updatedCfg)
-          setSyncedGameIds((prev) => ({
-            ...prev,
-            [game.id]: chosenProvider,
-          }))
+          const existingUnlinkedCloudMeta = metadatas.find(
+            (m) =>
+              Boolean(m.isGameSave) &&
+              m.name.toLowerCase() === game.name.toLowerCase() &&
+              !config?.localMappings[m.id]?.localPath
+          )
+
+          if (existingUnlinkedCloudMeta) {
+            await window.syncApi.assignLocalFolder(existingUnlinkedCloudMeta.id, game.localPath)
+            const pullRes = await window.syncApi.pullSync(existingUnlinkedCloudMeta.id)
+            setConfig(pullRes.config)
+            setSyncedGameIds((prev) => ({
+              ...prev,
+              [game.id]: existingUnlinkedCloudMeta.provider || chosenProvider,
+            }))
+          } else {
+            const { config: updatedCfg } = await window.syncApi.createGameSaveSync({
+              provider: chosenProvider,
+              name: game.name,
+              localPath: game.localPath,
+              ignoredPaths: game.ignoredPaths,
+              coverUrl: game.coverUrl || null,
+              thumbUrl: game.thumbUrl || null,
+              emulatorName: game.emulatorName || null,
+              systemName: game.systemName || null,
+            })
+            setConfig(updatedCfg)
+            setSyncedGameIds((prev) => ({
+              ...prev,
+              [game.id]: chosenProvider,
+            }))
+          }
           syncedCount++
         } catch (err: unknown) {
           errors.push(
@@ -796,7 +815,16 @@ export const App: React.FC = () => {
   const handleUnlinkLocal = async (sync: SyncMetadata) => {
     const updatedCfg = await window.syncApi.unlinkLocalFolder(sync.id)
     setConfig(updatedCfg)
-    showBanner('success', `Se desvinculó la ruta local de "${sync.name}" en este dispositivo.`)
+    if (editingGameSyncId === sync.id) {
+      setEditingGameSyncId(null)
+    }
+    showBanner(
+      'success',
+      tr(
+        `Unlinked "${sync.name}" from this device.`,
+        `Se desvinculó la ruta local de "${sync.name}" en este dispositivo.`
+      )
+    )
   }
 
   const handleDeleteSyncMetadata = async (sync: SyncMetadata) => {
@@ -1156,13 +1184,31 @@ export const App: React.FC = () => {
   const sectionMetadatas = metadatas.filter(
     (m) => Boolean(m.isGameSave) === (activeSection === 'games')
   )
-  const pcDetectedCount = detectedGames.filter(
+  const linkedSectionMetadatas = sectionMetadatas.filter((m) =>
+    Boolean(config?.localMappings[m.id]?.localPath)
+  )
+  const unlinkedCloudGames = metadatas.filter(
+    (m) => Boolean(m.isGameSave) && !config?.localMappings[m.id]?.localPath
+  )
+  const unlinkedCloudFiles = metadatas.filter(
+    (m) => !m.isGameSave && !config?.localMappings[m.id]?.localPath
+  )
+  const isGameLinkedOnThisPc = (gameName: string) =>
+    metadatas.some(
+      (m) =>
+        Boolean(m.isGameSave) &&
+        m.name.toLowerCase() === gameName.toLowerCase() &&
+        Boolean(config?.localMappings[m.id]?.localPath)
+    )
+  const availableDetectedGames = detectedGames.filter((g) => !isGameLinkedOnThisPc(g.name))
+  const pcDetectedCount = availableDetectedGames.filter(
     (g) => !g.source || g.source === 'ludusavi'
   ).length
-  const emulatorDetectedCount = detectedGames.filter(
+  const emulatorDetectedCount = availableDetectedGames.filter(
     (g) => g.source === 'emuatlas' || g.source === 'emuvault' || Boolean(g.emulatorName)
   ).length
-  const filteredDetectedGames = detectedGames.filter((g) => {
+  const filteredDetectedGames = availableDetectedGames.filter((g) => {
+    if (gameScannerSourceFilter === 'cloud') return false
     const isEmu = g.source === 'emuatlas' || g.source === 'emuvault' || Boolean(g.emulatorName)
     if (gameScannerSourceFilter === 'pc' && isEmu) return false
     if (gameScannerSourceFilter === 'emulators' && !isEmu) return false
@@ -1176,7 +1222,25 @@ export const App: React.FC = () => {
       Boolean(g.systemName && g.systemName.toLowerCase().includes(q))
     )
   })
-  const selectedGameObjects = detectedGames.filter((g) => selectedGameIds.includes(g.id))
+  const filteredUnlinkedCloudGames = unlinkedCloudGames.filter((m) => {
+    const q = gameSearchQuery.trim().toLowerCase()
+    if (!q) return true
+    return (
+      m.name.toLowerCase().includes(q) ||
+      m.driveFolderPath.toLowerCase().includes(q) ||
+      (m.lastPushedByDevice || '').toLowerCase().includes(q)
+    )
+  })
+  const filteredUnlinkedCloudFiles = unlinkedCloudFiles.filter((m) => {
+    const q = cloudSyncSearchQuery.trim().toLowerCase()
+    if (!q) return true
+    return (
+      m.name.toLowerCase().includes(q) ||
+      m.driveFolderPath.toLowerCase().includes(q) ||
+      PROVIDER_META[m.provider || 'gdrive'].label.toLowerCase().includes(q)
+    )
+  })
+  const selectedGameObjects = availableDetectedGames.filter((g) => selectedGameIds.includes(g.id))
 
   return (
     <div
@@ -1221,7 +1285,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.1-dev.8'}
+                v{config?.appVersion || '1.5.1-dev.9'}
               </p>
             </div>
           </div>
@@ -1528,7 +1592,7 @@ export const App: React.FC = () => {
                           : 'liquid-glass-sub border-white/10 liquid-text-secondary hover:bg-white/10'
                       }`}
                     >
-                      {tr('All', 'Todos')} ({detectedGames.length})
+                      {tr('All', 'Todos')} ({availableDetectedGames.length})
                     </button>
                     <button
                       type="button"
@@ -1556,12 +1620,141 @@ export const App: React.FC = () => {
                     >
                       {tr('Emulators & PC Ports', 'Emuladores y Ports PC')} ({emulatorDetectedCount})
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setGameScannerSourceFilter('cloud')}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition border ${
+                        gameScannerSourceFilter === 'cloud'
+                          ? theme === 'flat-red'
+                            ? 'bg-red-600 border-red-500 text-white shadow'
+                            : 'bg-sky-500/25 border-sky-400 text-sky-300 shadow'
+                          : 'liquid-glass-sub border-white/10 liquid-text-secondary hover:bg-white/10'
+                      }`}
+                    >
+                      {tr('In Cloud (Unlinked)', 'En la nube (Sin vincular)')} ({unlinkedCloudGames.length})
+                    </button>
                   </div>
                 </div>
 
                 {/* Cuerpo con secciones por emulador / PC y cuadrícula de juegos detectados */}
                 <div className="p-7 overflow-y-auto flex-1 min-h-[340px]">
-                  {scanningGames ? (
+                  {gameScannerSourceFilter === 'cloud' ? (
+                    filteredUnlinkedCloudGames.length === 0 ? (
+                      <div className="h-72 flex flex-col items-center justify-center gap-3 text-center">
+                        <Cloud className="w-10 h-10 liquid-text-muted" />
+                        <p className="text-sm font-bold liquid-text-primary">
+                          {tr(
+                            'No unlinked game saves found in your cloud accounts.',
+                            'No hay saves de videojuegos sin vincular en tus cuentas en la nube.'
+                          )}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {filteredUnlinkedCloudGames.map((sync) => {
+                          const pInfo = PROVIDER_META[sync.provider || 'gdrive']
+                          const autoMatch = autoSaveMatches[sync.id]
+                          return (
+                            <div
+                              key={sync.id}
+                              className="liquid-glass-sub rounded-2xl p-4 flex flex-col gap-3 border border-white/10"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <div className="w-12 h-12 rounded-xl overflow-hidden bg-slate-900/60 border border-white/15 flex items-center justify-center flex-shrink-0">
+                                    {sync.coverImage ? (
+                                      <img
+                                        src={sync.coverImage}
+                                        alt={sync.name}
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ) : (
+                                      <Gamepad2 className="w-5 h-5 text-emerald-400" />
+                                    )}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <h4 className="text-sm font-extrabold liquid-text-primary truncate">
+                                        {sync.name}
+                                      </h4>
+                                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-400/40">
+                                        {tr('Already in cloud', 'Ya en tu nube')}
+                                      </span>
+                                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full bg-gradient-to-r border ${pInfo.badgeColor}`}>
+                                        {pInfo.label}
+                                      </span>
+                                    </div>
+                                    <p className="text-[11px] liquid-text-muted mt-0.5">
+                                      {tr('Last push:', 'Último push:')} {sync.lastPushedByDevice || sync.createdByDevice || 'N/A'} &bull; {sync.lastPushedFileCount} {tr('files', 'arch.')} &bull; {formatDate(sync.lastPushedAt)}
+                                    </p>
+                                  </div>
+                                </div>
+                              </div>
+
+                              {autoMatch ? (
+                                <div className="flex flex-wrap items-center justify-between gap-2 bg-black/25 rounded-xl px-3 py-2 border border-emerald-400/30">
+                                  <code className="text-xs liquid-text-secondary font-mono truncate flex-1 min-w-[200px]">
+                                    {autoMatch.localPath}
+                                  </code>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAutoPullWithDetectedPath(sync, autoMatch)}
+                                    disabled={Boolean(busyAction)}
+                                    className="px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs flex items-center gap-1.5 transition"
+                                  >
+                                    <ArrowDownToLine className="w-3.5 h-3.5" />
+                                    {tr('Link & Pull', 'Vincular y Pull')}
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={manualPathInputs[sync.id] || ''}
+                                    onChange={(e) =>
+                                      setManualPathInputs((prev) => ({
+                                        ...prev,
+                                        [sync.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="C:\path\to\save..."
+                                    className="flex-1 min-w-[200px] liquid-glass rounded-xl px-3 py-2 text-xs font-mono liquid-text-primary focus:outline-none"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleBrowseManualPath(sync)}
+                                    disabled={Boolean(busyAction)}
+                                    className="px-3 py-2 rounded-xl liquid-glass hover:bg-white/10 text-sky-400 text-xs font-bold flex items-center gap-1.5 transition"
+                                  >
+                                    <FolderOpen className="w-3.5 h-3.5" />
+                                    {tr('Browse', 'Examinar')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAutoDetectSinglePath(sync)}
+                                    disabled={Boolean(busyAction)}
+                                    className="px-3 py-2 rounded-xl liquid-glass hover:bg-white/10 text-emerald-400 text-xs font-bold flex items-center gap-1.5 transition"
+                                  >
+                                    <Sparkles className="w-3.5 h-3.5" />
+                                    {tr('Auto-detect', 'Autodetectar')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleLinkManualPathAndPull(sync, true)}
+                                    disabled={Boolean(busyAction)}
+                                    className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition"
+                                  >
+                                    <ArrowDownToLine className="w-3.5 h-3.5" />
+                                    {tr('Link & Pull', 'Vincular y Pull')}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )
+                  ) : scanningGames ? (
                     <div className="h-72 flex flex-col items-center justify-center gap-3 text-center">
                       <Loader2 className="w-9 h-9 animate-spin text-sky-400" />
                       <div className="space-y-1">
@@ -1991,6 +2184,180 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Modal de Sincronizaciones en la Nube (Archivos normales sin vincular en esta PC) */}
+      {isCloudSyncsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !busyAction) {
+              setIsCloudSyncsModalOpen(false)
+            }
+          }}
+        >
+          <div
+            className={`w-full max-w-4xl rounded-3xl overflow-hidden flex flex-col max-h-[90vh] ${
+              theme === 'flat-red'
+                ? 'bg-[#101013] border border-red-600/80 shadow-2xl'
+                : 'liquid-glass-modal'
+            }`}
+          >
+            <div className="px-7 py-5 border-b border-white/15 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                <div
+                  className={`p-3 rounded-2xl ${
+                    theme === 'flat-red'
+                      ? 'bg-red-600/20 border border-red-500 text-red-400'
+                      : 'bg-sky-500/20 border border-sky-400/40 text-sky-400'
+                  }`}
+                >
+                  <Cloud className="w-6 h-6" />
+                </div>
+                <div>
+                  <span className="text-[10px] font-extrabold uppercase tracking-[0.2em] liquid-text-muted block">
+                    {tr('CLOUD FOLDERS', 'CARPETAS EN LA NUBE')}
+                  </span>
+                  <h2 className="text-xl font-black tracking-tight liquid-text-primary">
+                    {tr('Unlinked Syncs in Your Clouds', 'Sincronizaciones en la Nube sin Vincular')}
+                  </h2>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={loadingSyncs || Boolean(busyAction)}
+                  onClick={() => refreshMetadatas()}
+                  className="px-4 py-2 rounded-2xl liquid-glass-sub hover:bg-white/10 disabled:opacity-40 liquid-text-primary text-xs font-bold flex items-center gap-1.5 transition"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingSyncs ? 'animate-spin text-sky-400' : ''}`} />
+                  {tr('Refresh', 'Actualizar')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsCloudSyncsModalOpen(false)}
+                  className="px-4 py-2 rounded-2xl liquid-glass-sub hover:bg-white/10 liquid-text-secondary text-xs font-bold flex items-center gap-1.5 transition"
+                >
+                  <X className="w-4 h-4" />
+                  {tr('Close', 'Cerrar')}
+                </button>
+              </div>
+            </div>
+
+            <div className="px-7 py-4 border-b border-white/10 bg-black/20 flex items-center gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 liquid-text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={cloudSyncSearchQuery}
+                  onChange={(e) => setCloudSyncSearchQuery(e.target.value)}
+                  placeholder={tr('Search by sync name, cloud folder or service...', 'Buscar por nombre, carpeta en la nube o servicio...')}
+                  className="w-full liquid-glass-sub rounded-2xl pl-10 pr-4 py-2.5 text-sm liquid-text-primary placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-400/50"
+                />
+              </div>
+              <span className="text-xs font-bold px-3 py-1.5 rounded-xl liquid-glass-sub liquid-text-secondary">
+                {filteredUnlinkedCloudFiles.length} {tr('found', 'encontrada(s)')}
+              </span>
+            </div>
+
+            <div className="p-7 overflow-y-auto flex-1 min-h-[300px] space-y-3">
+              {filteredUnlinkedCloudFiles.length === 0 ? (
+                <div className="h-60 flex flex-col items-center justify-center gap-3 text-center">
+                  <Cloud className="w-10 h-10 liquid-text-muted" />
+                  <p className="text-sm font-bold liquid-text-primary">
+                    {unlinkedCloudFiles.length === 0
+                      ? tr('All your cloud folder syncs are already linked on this device.', 'Todas tus sincronizaciones de archivos en la nube ya están vinculadas en este dispositivo.')
+                      : tr('No cloud syncs match your search.', 'Ninguna sincronización coincide con tu búsqueda.')}
+                  </p>
+                </div>
+              ) : (
+                filteredUnlinkedCloudFiles.map((sync) => {
+                  const pInfo = PROVIDER_META[sync.provider || 'gdrive']
+                  return (
+                    <div
+                      key={sync.id}
+                      className="liquid-glass-sub rounded-2xl p-4 space-y-3 border border-white/10"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-12 h-12 rounded-xl overflow-hidden bg-slate-900/60 border border-white/15 flex items-center justify-center flex-shrink-0">
+                            {sync.coverImage ? (
+                              <img
+                                src={sync.coverImage}
+                                alt={sync.name}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <FolderSync className="w-5 h-5 text-sky-400" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h4 className="text-sm font-extrabold liquid-text-primary truncate">
+                                {sync.name}
+                              </h4>
+                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full bg-gradient-to-r border ${pInfo.badgeColor}`}>
+                                {pInfo.label}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-sky-400 font-mono truncate mt-0.5">
+                              /{sync.driveFolderPath}
+                            </p>
+                            <p className="text-[11px] liquid-text-muted">
+                              {tr('Last push:', 'Último push:')} {sync.lastPushedByDevice || sync.createdByDevice || 'N/A'} &bull; {sync.lastPushedFileCount} {tr('files', 'arch.')} &bull; {formatDate(sync.lastPushedAt)}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={manualPathInputs[sync.id] || ''}
+                          onChange={(e) =>
+                            setManualPathInputs((prev) => ({
+                              ...prev,
+                              [sync.id]: e.target.value,
+                            }))
+                          }
+                          placeholder={tr('Select local folder on this PC...', 'Selecciona la carpeta local en esta PC...')}
+                          className="flex-1 min-w-[220px] liquid-glass rounded-xl px-3 py-2 text-xs font-mono liquid-text-primary focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleBrowseManualPath(sync)}
+                          disabled={Boolean(busyAction)}
+                          className="px-3 py-2 rounded-xl liquid-glass hover:bg-white/10 text-sky-400 text-xs font-bold flex items-center gap-1.5 transition"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          {tr('Browse', 'Examinar')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleLinkManualPathAndPull(sync, true)}
+                          disabled={Boolean(busyAction)}
+                          className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs flex items-center gap-1.5 transition"
+                        >
+                          <ArrowDownToLine className="w-3.5 h-3.5" />
+                          {tr('Link & Pull', 'Vincular y Pull')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleLinkManualPathAndPull(sync, false)}
+                          disabled={Boolean(busyAction)}
+                          className="px-3 py-2 rounded-xl liquid-glass liquid-text-primary text-xs font-bold transition"
+                        >
+                          {tr('Assign path only', 'Solo asignar ruta')}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Progress Bar Banner (cuando el cuadro modal de creación no está abierto) */}
       {(progress || busyAction === 'create') && !isCreateModalOpen && (
         <div className="liquid-glass border-x-0 border-t-0 px-6 py-3 z-20">
@@ -2026,6 +2393,180 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Modal de Sincronizaciones en la Nube (Archivos normales sin vincular en esta PC) */}
+      {isCloudSyncsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !busyAction) {
+              setIsCloudSyncsModalOpen(false)
+            }
+          }}
+        >
+          <div
+            className={`w-full max-w-4xl rounded-3xl overflow-hidden flex flex-col max-h-[90vh] ${
+              theme === 'flat-red'
+                ? 'bg-[#101013] border border-red-600/80 shadow-2xl'
+                : 'liquid-glass-modal'
+            }`}
+          >
+            <div className="px-7 py-5 border-b border-white/15 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                <div
+                  className={`p-3 rounded-2xl ${
+                    theme === 'flat-red'
+                      ? 'bg-red-600/20 border border-red-500 text-red-400'
+                      : 'bg-sky-500/20 border border-sky-400/40 text-sky-400'
+                  }`}
+                >
+                  <Cloud className="w-6 h-6" />
+                </div>
+                <div>
+                  <span className="text-[10px] font-extrabold uppercase tracking-[0.2em] liquid-text-muted block">
+                    {tr('CLOUD FOLDERS', 'CARPETAS EN LA NUBE')}
+                  </span>
+                  <h2 className="text-xl font-black tracking-tight liquid-text-primary">
+                    {tr('Unlinked Syncs in Your Clouds', 'Sincronizaciones en la Nube sin Vincular')}
+                  </h2>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={loadingSyncs || Boolean(busyAction)}
+                  onClick={() => refreshMetadatas()}
+                  className="px-4 py-2 rounded-2xl liquid-glass-sub hover:bg-white/10 disabled:opacity-40 liquid-text-primary text-xs font-bold flex items-center gap-1.5 transition"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingSyncs ? 'animate-spin text-sky-400' : ''}`} />
+                  {tr('Refresh', 'Actualizar')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsCloudSyncsModalOpen(false)}
+                  className="px-4 py-2 rounded-2xl liquid-glass-sub hover:bg-white/10 liquid-text-secondary text-xs font-bold flex items-center gap-1.5 transition"
+                >
+                  <X className="w-4 h-4" />
+                  {tr('Close', 'Cerrar')}
+                </button>
+              </div>
+            </div>
+
+            <div className="px-7 py-4 border-b border-white/10 bg-black/20 flex items-center gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 liquid-text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={cloudSyncSearchQuery}
+                  onChange={(e) => setCloudSyncSearchQuery(e.target.value)}
+                  placeholder={tr('Search by sync name, cloud folder or service...', 'Buscar por nombre, carpeta en la nube o servicio...')}
+                  className="w-full liquid-glass-sub rounded-2xl pl-10 pr-4 py-2.5 text-sm liquid-text-primary placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-400/50"
+                />
+              </div>
+              <span className="text-xs font-bold px-3 py-1.5 rounded-xl liquid-glass-sub liquid-text-secondary">
+                {filteredUnlinkedCloudFiles.length} {tr('found', 'encontrada(s)')}
+              </span>
+            </div>
+
+            <div className="p-7 overflow-y-auto flex-1 min-h-[300px] space-y-3">
+              {filteredUnlinkedCloudFiles.length === 0 ? (
+                <div className="h-60 flex flex-col items-center justify-center gap-3 text-center">
+                  <Cloud className="w-10 h-10 liquid-text-muted" />
+                  <p className="text-sm font-bold liquid-text-primary">
+                    {unlinkedCloudFiles.length === 0
+                      ? tr('All your cloud folder syncs are already linked on this device.', 'Todas tus sincronizaciones de archivos en la nube ya están vinculadas en este dispositivo.')
+                      : tr('No cloud syncs match your search.', 'Ninguna sincronización coincide con tu búsqueda.')}
+                  </p>
+                </div>
+              ) : (
+                filteredUnlinkedCloudFiles.map((sync) => {
+                  const pInfo = PROVIDER_META[sync.provider || 'gdrive']
+                  return (
+                    <div
+                      key={sync.id}
+                      className="liquid-glass-sub rounded-2xl p-4 space-y-3 border border-white/10"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-12 h-12 rounded-xl overflow-hidden bg-slate-900/60 border border-white/15 flex items-center justify-center flex-shrink-0">
+                            {sync.coverImage ? (
+                              <img
+                                src={sync.coverImage}
+                                alt={sync.name}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <FolderSync className="w-5 h-5 text-sky-400" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h4 className="text-sm font-extrabold liquid-text-primary truncate">
+                                {sync.name}
+                              </h4>
+                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full bg-gradient-to-r border ${pInfo.badgeColor}`}>
+                                {pInfo.label}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-sky-400 font-mono truncate mt-0.5">
+                              /{sync.driveFolderPath}
+                            </p>
+                            <p className="text-[11px] liquid-text-muted">
+                              {tr('Last push:', 'Último push:')} {sync.lastPushedByDevice || sync.createdByDevice || 'N/A'} &bull; {sync.lastPushedFileCount} {tr('files', 'arch.')} &bull; {formatDate(sync.lastPushedAt)}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={manualPathInputs[sync.id] || ''}
+                          onChange={(e) =>
+                            setManualPathInputs((prev) => ({
+                              ...prev,
+                              [sync.id]: e.target.value,
+                            }))
+                          }
+                          placeholder={tr('Select local folder on this PC...', 'Selecciona la carpeta local en esta PC...')}
+                          className="flex-1 min-w-[220px] liquid-glass rounded-xl px-3 py-2 text-xs font-mono liquid-text-primary focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleBrowseManualPath(sync)}
+                          disabled={Boolean(busyAction)}
+                          className="px-3 py-2 rounded-xl liquid-glass hover:bg-white/10 text-sky-400 text-xs font-bold flex items-center gap-1.5 transition"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          {tr('Browse', 'Examinar')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleLinkManualPathAndPull(sync, true)}
+                          disabled={Boolean(busyAction)}
+                          className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs flex items-center gap-1.5 transition"
+                        >
+                          <ArrowDownToLine className="w-3.5 h-3.5" />
+                          {tr('Link & Pull', 'Vincular y Pull')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleLinkManualPathAndPull(sync, false)}
+                          disabled={Boolean(busyAction)}
+                          className="px-3 py-2 rounded-xl liquid-glass liquid-text-primary text-xs font-bold transition"
+                        >
+                          {tr('Assign path only', 'Solo asignar ruta')}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Status Notification */}
       {statusMessage && (
         <div className="max-w-6xl w-full mx-auto px-6 pt-4 relative z-10">
@@ -2048,6 +2589,180 @@ export const App: React.FC = () => {
             >
               {tr('Close', 'Cerrar')}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Sincronizaciones en la Nube (Archivos normales sin vincular en esta PC) */}
+      {isCloudSyncsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !busyAction) {
+              setIsCloudSyncsModalOpen(false)
+            }
+          }}
+        >
+          <div
+            className={`w-full max-w-4xl rounded-3xl overflow-hidden flex flex-col max-h-[90vh] ${
+              theme === 'flat-red'
+                ? 'bg-[#101013] border border-red-600/80 shadow-2xl'
+                : 'liquid-glass-modal'
+            }`}
+          >
+            <div className="px-7 py-5 border-b border-white/15 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                <div
+                  className={`p-3 rounded-2xl ${
+                    theme === 'flat-red'
+                      ? 'bg-red-600/20 border border-red-500 text-red-400'
+                      : 'bg-sky-500/20 border border-sky-400/40 text-sky-400'
+                  }`}
+                >
+                  <Cloud className="w-6 h-6" />
+                </div>
+                <div>
+                  <span className="text-[10px] font-extrabold uppercase tracking-[0.2em] liquid-text-muted block">
+                    {tr('CLOUD FOLDERS', 'CARPETAS EN LA NUBE')}
+                  </span>
+                  <h2 className="text-xl font-black tracking-tight liquid-text-primary">
+                    {tr('Unlinked Syncs in Your Clouds', 'Sincronizaciones en la Nube sin Vincular')}
+                  </h2>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={loadingSyncs || Boolean(busyAction)}
+                  onClick={() => refreshMetadatas()}
+                  className="px-4 py-2 rounded-2xl liquid-glass-sub hover:bg-white/10 disabled:opacity-40 liquid-text-primary text-xs font-bold flex items-center gap-1.5 transition"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingSyncs ? 'animate-spin text-sky-400' : ''}`} />
+                  {tr('Refresh', 'Actualizar')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsCloudSyncsModalOpen(false)}
+                  className="px-4 py-2 rounded-2xl liquid-glass-sub hover:bg-white/10 liquid-text-secondary text-xs font-bold flex items-center gap-1.5 transition"
+                >
+                  <X className="w-4 h-4" />
+                  {tr('Close', 'Cerrar')}
+                </button>
+              </div>
+            </div>
+
+            <div className="px-7 py-4 border-b border-white/10 bg-black/20 flex items-center gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 liquid-text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={cloudSyncSearchQuery}
+                  onChange={(e) => setCloudSyncSearchQuery(e.target.value)}
+                  placeholder={tr('Search by sync name, cloud folder or service...', 'Buscar por nombre, carpeta en la nube o servicio...')}
+                  className="w-full liquid-glass-sub rounded-2xl pl-10 pr-4 py-2.5 text-sm liquid-text-primary placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-400/50"
+                />
+              </div>
+              <span className="text-xs font-bold px-3 py-1.5 rounded-xl liquid-glass-sub liquid-text-secondary">
+                {filteredUnlinkedCloudFiles.length} {tr('found', 'encontrada(s)')}
+              </span>
+            </div>
+
+            <div className="p-7 overflow-y-auto flex-1 min-h-[300px] space-y-3">
+              {filteredUnlinkedCloudFiles.length === 0 ? (
+                <div className="h-60 flex flex-col items-center justify-center gap-3 text-center">
+                  <Cloud className="w-10 h-10 liquid-text-muted" />
+                  <p className="text-sm font-bold liquid-text-primary">
+                    {unlinkedCloudFiles.length === 0
+                      ? tr('All your cloud folder syncs are already linked on this device.', 'Todas tus sincronizaciones de archivos en la nube ya están vinculadas en este dispositivo.')
+                      : tr('No cloud syncs match your search.', 'Ninguna sincronización coincide con tu búsqueda.')}
+                  </p>
+                </div>
+              ) : (
+                filteredUnlinkedCloudFiles.map((sync) => {
+                  const pInfo = PROVIDER_META[sync.provider || 'gdrive']
+                  return (
+                    <div
+                      key={sync.id}
+                      className="liquid-glass-sub rounded-2xl p-4 space-y-3 border border-white/10"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-12 h-12 rounded-xl overflow-hidden bg-slate-900/60 border border-white/15 flex items-center justify-center flex-shrink-0">
+                            {sync.coverImage ? (
+                              <img
+                                src={sync.coverImage}
+                                alt={sync.name}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <FolderSync className="w-5 h-5 text-sky-400" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h4 className="text-sm font-extrabold liquid-text-primary truncate">
+                                {sync.name}
+                              </h4>
+                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full bg-gradient-to-r border ${pInfo.badgeColor}`}>
+                                {pInfo.label}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-sky-400 font-mono truncate mt-0.5">
+                              /{sync.driveFolderPath}
+                            </p>
+                            <p className="text-[11px] liquid-text-muted">
+                              {tr('Last push:', 'Último push:')} {sync.lastPushedByDevice || sync.createdByDevice || 'N/A'} &bull; {sync.lastPushedFileCount} {tr('files', 'arch.')} &bull; {formatDate(sync.lastPushedAt)}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={manualPathInputs[sync.id] || ''}
+                          onChange={(e) =>
+                            setManualPathInputs((prev) => ({
+                              ...prev,
+                              [sync.id]: e.target.value,
+                            }))
+                          }
+                          placeholder={tr('Select local folder on this PC...', 'Selecciona la carpeta local en esta PC...')}
+                          className="flex-1 min-w-[220px] liquid-glass rounded-xl px-3 py-2 text-xs font-mono liquid-text-primary focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleBrowseManualPath(sync)}
+                          disabled={Boolean(busyAction)}
+                          className="px-3 py-2 rounded-xl liquid-glass hover:bg-white/10 text-sky-400 text-xs font-bold flex items-center gap-1.5 transition"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          {tr('Browse', 'Examinar')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleLinkManualPathAndPull(sync, true)}
+                          disabled={Boolean(busyAction)}
+                          className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs flex items-center gap-1.5 transition"
+                        >
+                          <ArrowDownToLine className="w-3.5 h-3.5" />
+                          {tr('Link & Pull', 'Vincular y Pull')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleLinkManualPathAndPull(sync, false)}
+                          disabled={Boolean(busyAction)}
+                          className="px-3 py-2 rounded-xl liquid-glass liquid-text-primary text-xs font-bold transition"
+                        >
+                          {tr('Assign path only', 'Solo asignar ruta')}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -2915,7 +3630,7 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            {activeSection === 'games' && sectionMetadatas.length === 0 ? (
+            {activeSection === 'games' && linkedSectionMetadatas.length === 0 ? (
               /* Pantalla vacía de Saves de Videojuegos: al pulsar donde deberían ir las sincronizaciones se abre el menú estilo pausa de escaneo */
               <div
                 onClick={() => !busyAction && handleOpenGameScanner()}
@@ -2963,7 +3678,7 @@ export const App: React.FC = () => {
               </div>
             ) : (
               <>
-                {activeSection === 'games' && (
+                {activeSection === 'games' ? (
                   <div
                     onClick={() => !busyAction && handleOpenGameScanner()}
                     className={`rounded-2xl px-5 py-3.5 cursor-pointer border border-dashed flex flex-wrap items-center justify-between gap-3 transition ${
@@ -2985,6 +3700,48 @@ export const App: React.FC = () => {
                       {tr('Open save scanner', 'Abrir escáner de saves')}
                     </span>
                   </div>
+                ) : (
+                  <div
+                    onClick={() => !busyAction && setIsCloudSyncsModalOpen(true)}
+                    className={`rounded-2xl px-5 py-3.5 cursor-pointer border border-dashed flex flex-wrap items-center justify-between gap-3 transition ${
+                      theme === 'flat-red'
+                        ? 'bg-[#141418] border-red-500/50 hover:border-red-500'
+                        : 'liquid-glass-sub border-sky-400/40 hover:border-sky-400'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <Cloud className="w-5 h-5 text-sky-400 flex-shrink-0" />
+                      <span className="text-xs font-bold liquid-text-primary">
+                        {unlinkedCloudFiles.length > 0
+                          ? tr(
+                              `Found ${unlinkedCloudFiles.length} unlinked folder sync(s) in your cloud accounts. Click here to browse and link them.`,
+                              `Se encontraron ${unlinkedCloudFiles.length} sincronización(es) en la nube sin vincular en esta PC. Haz clic aquí para verlas.`
+                            )
+                          : tr(
+                              'Browse unlinked folder syncs in your cloud accounts.',
+                              'Explorar sincronizaciones de carpetas en tus cuentas en la nube.'
+                            )}
+                      </span>
+                    </div>
+                    <span className="text-xs font-extrabold text-sky-400 underline">
+                      {tr('Browse Cloud Syncs', 'Explorar en la nube')} ({unlinkedCloudFiles.length})
+                    </span>
+                  </div>
+                )}
+
+                {activeSection === 'files' && linkedSectionMetadatas.length === 0 && (
+                  <div className="liquid-glass rounded-3xl p-10 text-center space-y-3">
+                    <FolderSync className="w-10 h-10 text-sky-400 mx-auto" />
+                    <h3 className="text-lg font-extrabold liquid-text-primary">
+                      {tr('No regular syncs linked on this PC yet', 'Aún no hay sincronizaciones vinculadas en esta PC')}
+                    </h3>
+                    <p className="text-xs liquid-text-muted max-w-md mx-auto">
+                      {tr(
+                        'Create a new sync with + New Sync or browse your cloud accounts above to link an existing folder.',
+                        'Crea una nueva con + Nueva Sincronización o explora tus nubes arriba para vincular una carpeta existente.'
+                      )}
+                    </p>
+                  </div>
                 )}
 
                 {/* Secciones Divididas por Cada Servicio Conectado */}
@@ -3004,16 +3761,15 @@ export const App: React.FC = () => {
                     }
                     return true
                   }
-                  const serviceMetas = sectionMetadatas
+                  const serviceMetas = linkedSectionMetadatas
                     .filter((m) => (m.provider || 'gdrive') === provider)
                     .sort((a, b) => {
                       const aPending = isSyncPendingPull(a) ? 1 : 0
                       const bPending = isSyncPendingPull(b) ? 1 : 0
                       return bPending - aPending
                     })
-                  const serviceLinkedCount = serviceMetas.filter((m) =>
-                    Boolean(config?.localMappings[m.id]?.localPath)
-                  ).length
+                  if (serviceMetas.length === 0) return null
+                  const serviceLinkedCount = serviceMetas.length
 
                   return (
                     <section key={provider} className="space-y-4">
