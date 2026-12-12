@@ -4841,6 +4841,7 @@ using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 public static class SyncSeinenExeNative {
   [DllImport("kernel32.dll", SetLastError = true)]
@@ -4892,9 +4893,30 @@ public static class SyncSeinenExeNative {
       CloseHandle(h);
     }
   }
+
+  public static void StartStdinListener() {
+    Thread t = new Thread(() => {
+      try {
+        string line;
+        while ((line = Console.In.ReadLine()) != null) {
+          line = line.Trim();
+          if (line.StartsWith("RESUME ")) {
+            int rpid;
+            if (int.TryParse(line.Substring(7).Trim(), out rpid)) {
+              Resume(rpid);
+            }
+          }
+        }
+      } catch {}
+      Environment.Exit(0);
+    });
+    t.IsBackground = true;
+    t.Start();
+  }
 }
 "@
 
+[SyncSeinenExeNative]::StartStdinListener()
 $targets = ConvertFrom-Json '${pathsJson.replace(/'/g, "''")}'
 $targetSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($t in $targets) { [void]$targetSet.Add($t) }
@@ -4904,19 +4926,7 @@ foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
   [void]$seenPids.Add($p.Id)
 }
 
-$readTask = [Console]::In.ReadLineAsync()
-
 while ($true) {
-  while ($readTask.IsCompleted) {
-    $line = $readTask.Result
-    if ($null -eq $line) { exit 0 }
-    if ($line -match '^RESUME\\s+(\\d+)$') {
-      $rpid = [int]$Matches[1]
-      [void][SyncSeinenExeNative]::Resume($rpid)
-    }
-    $readTask = [Console]::In.ReadLineAsync()
-  }
-
   $currentPids = New-Object 'System.Collections.Generic.HashSet[int]'
   foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
     $procId = $p.Id
@@ -4933,7 +4943,7 @@ while ($true) {
     }
   }
   $seenPids.IntersectWith($currentPids)
-  Start-Sleep -Milliseconds 180
+  Start-Sleep -Milliseconds 150
 }
 `
 
