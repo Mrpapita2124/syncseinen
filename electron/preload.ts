@@ -12,6 +12,10 @@ contextBridge.exposeInMainWorld('syncApi', {
   pickGameExecutable: () => ipcRenderer.invoke('dialog:pickGameExecutable'),
   setGameExecutable: (syncId: string, executablePath: string | null) =>
     ipcRenderer.invoke('sync:setGameExecutable', syncId, executablePath),
+  setGameAutoSync: (
+    syncId: string,
+    prefs: { autoPullOnLaunch?: boolean; autoPushOnExit?: boolean }
+  ) => ipcRenderer.invoke('sync:setGameAutoSync', syncId, prefs),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   downloadAndInstallUpdate: (params: { downloadUrl: string; assetName: string }) =>
     ipcRenderer.invoke('update:downloadAndInstall', params),

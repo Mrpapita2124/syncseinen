@@ -58,6 +58,8 @@ export interface LocalSyncMapping {
   lastPushedAt?: string
   ignoredPaths?: string[]
   executablePath?: string
+  autoPullOnLaunch?: boolean
+  autoPushOnExit?: boolean
 }
 
 export interface FolderEntryItem {
@@ -640,6 +642,7 @@ class RcloneSyncService {
   private loginCanceled = false
   private metadataFolderEnsured: Set<CloudProvider> = new Set()
   private metadatasCache: Map<string, SyncMetadata> = new Map()
+  private listMetadatasInFlight: Promise<SyncMetadata[]> | null = null
   private onProgressCallback?: (event: SyncProgressEvent) => void
 
   constructor(onProgress?: (event: SyncProgressEvent) => void) {
@@ -1360,18 +1363,29 @@ class RcloneSyncService {
    * de todos los servicios conectados (Google Drive, Dropbox, OneDrive).
    */
   public async listSyncMetadatas(): Promise<SyncMetadata[]> {
+    if (this.listMetadatasInFlight) {
+      return this.listMetadatasInFlight
+    }
+    this.listMetadatasInFlight = this.doListSyncMetadatas().finally(() => {
+      this.listMetadatasInFlight = null
+    })
+    return this.listMetadatasInFlight
+  }
+
+  private async doListSyncMetadatas(): Promise<SyncMetadata[]> {
     const connected = getConnectedServices()
     const activeProviders = ALL_PROVIDERS.filter((p) => connected[p])
     if (activeProviders.length === 0) return []
 
-    const baseTempMetaDir = path.join(os.tmpdir(), 'syncseinen-metadata-cache')
-    if (fs.existsSync(baseTempMetaDir)) {
-      fs.rmSync(baseTempMetaDir, { recursive: true, force: true })
-    }
+    const baseTempMetaDir = path.join(
+      os.tmpdir(),
+      `syncseinen-metadata-cache-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    )
     fs.mkdirSync(baseTempMetaDir, { recursive: true })
 
     const metadatas: SyncMetadata[] = []
-    this.metadatasCache.clear()
+    try {
+      this.metadatasCache.clear()
 
     await Promise.all(
       activeProviders.map(async (provider) => {
@@ -1446,13 +1460,25 @@ class RcloneSyncService {
       })
     )
 
-    metadatas.sort((a, b) => {
-      const dateA = a.lastPushedAt || a.createdAt
-      const dateB = b.lastPushedAt || b.createdAt
-      return dateB.localeCompare(dateA)
-    })
+      metadatas.sort((a, b) => {
+        const dateA = a.lastPushedAt || a.createdAt
+        const dateB = b.lastPushedAt || b.createdAt
+        return dateB.localeCompare(dateA)
+      })
 
-    return metadatas
+      return metadatas
+    } finally {
+      try {
+        fs.rmSync(baseTempMetaDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 50,
+        })
+      } catch {
+        // ignore cleanup error
+      }
+    }
   }
 
   public async saveSyncMetadataToDrive(meta: SyncMetadata): Promise<SyncMetadata> {
@@ -4772,6 +4798,10 @@ async function handleInterceptedGameLaunch(pid: number, exePath: string) {
     }
 
     const [syncId, mapping] = entry
+    if (mapping.autoPullOnLaunch === false) {
+      resumeTarget()
+      return
+    }
     let metas: SyncMetadata[] = []
     try {
       metas = await rcloneService.listSyncMetadatas()
@@ -4833,6 +4863,7 @@ async function handleInterceptedGameExit(exePath: string) {
 
     if (!entry) return
     const [syncId, mapping] = entry
+    if (mapping.autoPushOnExit === false) return
     if (!mapping.localPath || !fs.existsSync(mapping.localPath)) return
 
     let metas: SyncMetadata[] = []
@@ -4871,16 +4902,22 @@ function refreshGameExeWatcher() {
   if (process.platform !== 'win32' || isQuitting) return
 
   const cfg = loadConfig()
-  const watchedPaths = Array.from(
-    new Set(
-      Object.values(cfg.localMappings || {})
-        .map((m) => (m?.executablePath ? path.normalize(m.executablePath).toLowerCase() : ''))
-        .filter(Boolean)
-    )
-  )
+  const watchedTargetsMap = new Map<string, boolean>()
+  for (const m of Object.values(cfg.localMappings || {})) {
+    if (!m?.executablePath) continue
+    const pullEnabled = m.autoPullOnLaunch !== false
+    const pushEnabled = m.autoPushOnExit !== false
+    if (!pullEnabled && !pushEnabled) continue
+    const norm = path.normalize(m.executablePath).toLowerCase()
+    watchedTargetsMap.set(norm, (watchedTargetsMap.get(norm) ?? false) || pullEnabled)
+  }
 
-  if (watchedPaths.length === 0) return
+  if (watchedTargetsMap.size === 0) return
 
+  const watchedPaths = Array.from(watchedTargetsMap.entries()).map(([p, suspend]) => ({
+    path: p,
+    suspend,
+  }))
   const pathsJson = JSON.stringify(watchedPaths)
   const psScript = `
 $ErrorActionPreference = 'SilentlyContinue'
@@ -4966,8 +5003,8 @@ public static class SyncSeinenExeNative {
 
 [SyncSeinenExeNative]::StartStdinListener()
 $targets = ConvertFrom-Json '${pathsJson.replace(/'/g, "''")}'
-$targetSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($t in $targets) { [void]$targetSet.Add($t) }
+$targetMap = New-Object 'System.Collections.Generic.Dictionary[string, bool]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($t in $targets) { $targetMap[$t.path] = [bool]$t.suspend }
 
 $seenPids = New-Object 'System.Collections.Generic.HashSet[int]'
 foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
@@ -4983,12 +5020,16 @@ while ($true) {
     if (-not $seenPids.Contains($procId)) {
       [void]$seenPids.Add($procId)
       $exe = [SyncSeinenExeNative]::GetPath($procId)
-      if ($exe -and $targetSet.Contains($exe)) {
-        [void][SyncSeinenExeNative]::Suspend($procId)
+      if ($exe -and $targetMap.ContainsKey($exe)) {
+        if ($targetMap[$exe]) {
+          [void][SyncSeinenExeNative]::Suspend($procId)
+        }
         $watchedActive[$procId] = $exe
-        $payload = @{ event = 'launched'; pid = $procId; exePath = $exe } | ConvertTo-Json -Compress
-        [Console]::Out.WriteLine($payload)
-        [Console]::Out.Flush()
+        if ($targetMap[$exe]) {
+          $payload = @{ event = 'launched'; pid = $procId; exePath = $exe } | ConvertTo-Json -Compress
+          [Console]::Out.WriteLine($payload)
+          [Console]::Out.Flush()
+        }
       }
     }
   }
@@ -5006,7 +5047,7 @@ while ($true) {
     [Console]::Out.WriteLine($payload)
     [Console]::Out.Flush()
   }
-  Start-Sleep -Milliseconds 150
+  Start-Sleep -Milliseconds 80
 }
 `
 
@@ -5271,6 +5312,35 @@ app.whenReady().then(() => {
         const updated = { ...mapping }
         delete updated.executablePath
         cfg.localMappings[syncId] = updated
+      }
+      saveConfig(cfg)
+      refreshGameExeWatcher()
+      cfg.appVersion = app.getVersion()
+      cfg.platform = process.platform
+      return cfg
+    }
+  )
+
+  ipcMain.handle(
+    'sync:setGameAutoSync',
+    async (
+      _e,
+      syncId: string,
+      prefs: { autoPullOnLaunch?: boolean; autoPushOnExit?: boolean }
+    ) => {
+      const cfg = loadConfig()
+      const mapping = cfg.localMappings[syncId]
+      if (!mapping) {
+        throw new Error('Primero vincula la carpeta local de este juego en esta PC.')
+      }
+      cfg.localMappings[syncId] = {
+        ...mapping,
+        ...(typeof prefs.autoPullOnLaunch === 'boolean'
+          ? { autoPullOnLaunch: prefs.autoPullOnLaunch }
+          : {}),
+        ...(typeof prefs.autoPushOnExit === 'boolean'
+          ? { autoPushOnExit: prefs.autoPushOnExit }
+          : {}),
       }
       saveConfig(cfg)
       refreshGameExeWatcher()

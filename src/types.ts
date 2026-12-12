@@ -46,6 +46,8 @@ export interface LocalSyncMapping {
   lastPushedAt?: string
   ignoredPaths?: string[]
   executablePath?: string
+  autoPullOnLaunch?: boolean
+  autoPushOnExit?: boolean
 }
 
 export interface FolderEntryItem {
@@ -123,6 +125,10 @@ export interface SyncApi {
   }) => Promise<AppConfig>
   pickGameExecutable: () => Promise<string | null>
   setGameExecutable: (syncId: string, executablePath: string | null) => Promise<AppConfig>
+  setGameAutoSync: (
+    syncId: string,
+    prefs: { autoPullOnLaunch?: boolean; autoPushOnExit?: boolean }
+  ) => Promise<AppConfig>
   checkForUpdates: () => Promise<UpdateCheckResult>
   downloadAndInstallUpdate: (params: {
     downloadUrl: string
