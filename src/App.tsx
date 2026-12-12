@@ -394,6 +394,40 @@ export const App: React.FC = () => {
     }
   }
 
+  const handleAutoDetectSinglePath = async (sync: SyncMetadata) => {
+    setBusyAction(`autodetect-${sync.id}`)
+    try {
+      const found = await window.syncApi.findAutoSavePaths([sync])
+      const match = found?.[sync.id]
+      if (match?.localPath) {
+        setAutoSaveMatches((prev) => ({ ...prev, [sync.id]: match }))
+        setManualPathInputs((prev) => ({ ...prev, [sync.id]: match.localPath }))
+        showBanner(
+          'success',
+          tr(
+            `Path detected for "${sync.name}": ${match.localPath}`,
+            `Ruta detectada para "${sync.name}": ${match.localPath}`
+          )
+        )
+      } else {
+        showBanner(
+          'error',
+          tr(
+            `Could not automatically detect a save path for "${sync.name}".`,
+            `No se pudo autodetectar una ruta de guardado para "${sync.name}".`
+          )
+        )
+      }
+    } catch (err: unknown) {
+      showBanner(
+        'error',
+        err instanceof Error ? err.message : tr('Auto-detection failed.', 'Error al autodetectar la ruta.')
+      )
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
   const handleChangeCloseBehavior = async (nextBehavior: 'tray' | 'quit') => {
     setCloseBehavior(nextBehavior)
     const updated = await window.syncApi.setPreferences({ closeBehavior: nextBehavior })
@@ -1187,7 +1221,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.1-dev.7'}
+                v{config?.appVersion || '1.5.1-dev.8'}
               </p>
             </div>
           </div>
@@ -2721,6 +2755,21 @@ export const App: React.FC = () => {
                           <FolderOpen className="w-4 h-4" />
                           {tr('Browse', 'Examinar')}
                         </button>
+                        {editingGameSync.isGameSave && (
+                          <button
+                            type="button"
+                            onClick={() => handleAutoDetectSinglePath(editingGameSync)}
+                            disabled={Boolean(busyAction)}
+                            className="px-3 py-2 rounded-xl liquid-glass hover:bg-white/10 text-emerald-400 text-xs font-bold flex items-center gap-1.5 transition"
+                          >
+                            {busyAction === `autodetect-${editingGameSync.id}` ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-4 h-4" />
+                            )}
+                            {tr('Auto-detect path', 'Autodetectar ruta')}
+                          </button>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         <button
