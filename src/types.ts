@@ -68,6 +68,7 @@ export interface AppConfig {
   closeBehavior?: 'tray' | 'quit'
   viewMode?: 'grid' | 'list'
   updateChannel?: 'stable' | 'dev-previews'
+  launchOnStartup?: boolean
   localMappings: Record<string, LocalSyncMapping>
 }
 
@@ -122,6 +123,7 @@ export interface SyncApi {
     theme?: 'liquid' | 'flat-red' | 'material'
     closeBehavior?: 'tray' | 'quit'
     updateChannel?: 'stable' | 'dev-previews'
+    launchOnStartup?: boolean
   }) => Promise<AppConfig>
   pickGameExecutable: () => Promise<string | null>
   setGameExecutable: (syncId: string, executablePath: string | null) => Promise<AppConfig>

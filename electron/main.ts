@@ -80,6 +80,7 @@ export interface AppConfig {
   closeBehavior?: 'tray' | 'quit'
   viewMode?: 'grid' | 'list'
   updateChannel?: 'stable' | 'dev-previews'
+  launchOnStartup?: boolean
   localMappings: Record<string, LocalSyncMapping>
 }
 
@@ -5152,12 +5153,14 @@ function createTray() {
 
 function createWindow() {
   const iconPath = resolveAppIconPath()
+  const startInBackground = process.argv.includes('--background')
 
   win = new BrowserWindow({
     width: 1200,
     height: 820,
     minWidth: 940,
     minHeight: 660,
+    show: !startInBackground,
     title: 'SyncSeinen',
     icon: iconPath,
     backgroundColor: '#020617',
@@ -5273,6 +5276,7 @@ app.whenReady().then(() => {
         theme?: 'liquid' | 'flat-red' | 'material'
         closeBehavior?: 'tray' | 'quit'
         updateChannel?: 'stable' | 'dev-previews'
+        launchOnStartup?: boolean
       }
     ) => {
       const cfg = loadConfig()
@@ -5284,6 +5288,19 @@ app.whenReady().then(() => {
       if (prefs.closeBehavior) cfg.closeBehavior = prefs.closeBehavior
       if (prefs.updateChannel && process.platform === 'win32') {
         cfg.updateChannel = prefs.updateChannel === 'dev-previews' ? 'dev-previews' : 'stable'
+      }
+      if (typeof prefs.launchOnStartup === 'boolean' && process.platform === 'win32') {
+        cfg.launchOnStartup = prefs.launchOnStartup
+        const exePath = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
+        try {
+          app.setLoginItemSettings({
+            openAtLogin: prefs.launchOnStartup,
+            path: exePath,
+            args: ['--background'],
+          })
+        } catch (err) {
+          console.error('Error setting Windows startup login item:', err)
+        }
       }
       saveConfig(cfg)
       cfg.appVersion = app.getVersion()

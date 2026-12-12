@@ -145,6 +145,7 @@ export const App: React.FC = () => {
   const [theme, setTheme] = useState<'liquid' | 'flat-red' | 'material'>('liquid')
   const [closeBehavior, setCloseBehavior] = useState<'tray' | 'quit'>('tray')
   const [updateChannel, setUpdateChannel] = useState<'stable' | 'dev-previews'>('stable')
+  const [launchOnStartup, setLaunchOnStartup] = useState<boolean>(false)
   const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false)
@@ -280,6 +281,7 @@ export const App: React.FC = () => {
         } else {
           setUpdateChannel('stable')
         }
+        setLaunchOnStartup(Boolean(cfg.platform === 'win32' && cfg.launchOnStartup))
 
         const anyConnected =
           cfg.isConnected ||
@@ -436,6 +438,13 @@ export const App: React.FC = () => {
   const handleChangeCloseBehavior = async (nextBehavior: 'tray' | 'quit') => {
     setCloseBehavior(nextBehavior)
     const updated = await window.syncApi.setPreferences({ closeBehavior: nextBehavior })
+    setConfig(updated)
+  }
+
+  const handleChangeLaunchOnStartup = async (enabled: boolean) => {
+    if (config?.platform !== 'win32') return
+    setLaunchOnStartup(enabled)
+    const updated = await window.syncApi.setPreferences({ launchOnStartup: enabled })
     setConfig(updated)
   }
 
@@ -1352,7 +1361,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.2-dev.4'}
+                v{config?.appVersion || '1.5.2-dev.5'}
               </p>
             </div>
           </div>
@@ -3925,6 +3934,58 @@ export const App: React.FC = () => {
                       >
                         <span>Dev Previews</span>
                         {updateChannel === 'dev-previews' && <Check className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    className={`border-t ${
+                      theme === 'flat-red' ? 'border-zinc-800' : 'border-white/10'
+                    }`}
+                  />
+
+                  <div className="space-y-2.5">
+                    <span className="block text-xs font-extrabold uppercase tracking-wider liquid-text-primary">
+                      {tr('5. Start with Windows', '5. Iniciar con Windows')}
+                    </span>
+                    <p className="text-xs liquid-text-muted">
+                      {tr(
+                        'Automatically launch SyncSeinen in the background (system tray) when Windows starts:',
+                        'Inicia SyncSeinen automáticamente en segundo plano (bandeja del sistema) al encender Windows:'
+                      )}
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleChangeLaunchOnStartup(true)}
+                        className={`px-4 py-2.5 rounded-2xl text-xs font-bold flex items-center justify-between transition ${
+                          launchOnStartup
+                            ? theme === 'flat-red'
+                              ? 'bg-red-600 text-white border border-red-500'
+                              : 'liquid-glass-sub text-emerald-400 border border-emerald-400/50'
+                            : theme === 'flat-red'
+                              ? 'bg-[#18181c] text-zinc-300 border border-zinc-800 hover:border-red-500/60 hover:text-white'
+                              : 'liquid-glass-sub liquid-text-secondary hover:bg-white/10'
+                        }`}
+                      >
+                        <span>{tr('Enabled (start in background)', 'Activado (iniciar en segundo plano)')}</span>
+                        {launchOnStartup && <Check className="w-4 h-4" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeLaunchOnStartup(false)}
+                        className={`px-4 py-2.5 rounded-2xl text-xs font-bold flex items-center justify-between transition ${
+                          !launchOnStartup
+                            ? theme === 'flat-red'
+                              ? 'bg-red-600 text-white border border-red-500'
+                              : 'liquid-glass-sub text-sky-400 border border-sky-400/50'
+                            : theme === 'flat-red'
+                              ? 'bg-[#18181c] text-zinc-300 border border-zinc-800 hover:border-red-500/60 hover:text-white'
+                              : 'liquid-glass-sub liquid-text-secondary hover:bg-white/10'
+                        }`}
+                      >
+                        <span>{tr('Disabled', 'Desactivado')}</span>
+                        {!launchOnStartup && <Check className="w-4 h-4" />}
                       </button>
                     </div>
                   </div>

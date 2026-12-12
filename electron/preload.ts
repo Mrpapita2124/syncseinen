@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('syncApi', {
     theme?: 'liquid' | 'flat-red' | 'material'
     closeBehavior?: 'tray' | 'quit'
     updateChannel?: 'stable' | 'dev-previews'
+    launchOnStartup?: boolean
   }) => ipcRenderer.invoke('config:setPreferences', prefs),
   pickGameExecutable: () => ipcRenderer.invoke('dialog:pickGameExecutable'),
   setGameExecutable: (syncId: string, executablePath: string | null) =>
