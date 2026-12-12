@@ -4919,14 +4919,14 @@ while ($true) {
 
   $currentPids = New-Object 'System.Collections.Generic.HashSet[int]'
   foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
-    $pid = $p.Id
-    [void]$currentPids.Add($pid)
-    if (-not $seenPids.Contains($pid)) {
-      [void]$seenPids.Add($pid)
-      $exe = [SyncSeinenExeNative]::GetPath($pid)
+    $procId = $p.Id
+    [void]$currentPids.Add($procId)
+    if (-not $seenPids.Contains($procId)) {
+      [void]$seenPids.Add($procId)
+      $exe = [SyncSeinenExeNative]::GetPath($procId)
       if ($exe -and $targetSet.Contains($exe)) {
-        [void][SyncSeinenExeNative]::Suspend($pid)
-        $payload = @{ event = 'launched'; pid = $pid; exePath = $exe } | ConvertTo-Json -Compress
+        [void][SyncSeinenExeNative]::Suspend($procId)
+        $payload = @{ event = 'launched'; pid = $procId; exePath = $exe } | ConvertTo-Json -Compress
         [Console]::Out.WriteLine($payload)
         [Console]::Out.Flush()
       }
