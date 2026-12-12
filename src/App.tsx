@@ -1352,7 +1352,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.2-dev.1'}
+                v{config?.appVersion || '1.5.2-dev.2'}
               </p>
             </div>
           </div>
@@ -1560,15 +1560,30 @@ export const App: React.FC = () => {
 
               <div className="flex items-center gap-2">
                 {gameScannerStep === 'select' && (
-                  <button
-                    type="button"
-                    disabled={scanningGames}
-                    onClick={runGameSavesScan}
-                    className="px-3.5 py-2 rounded-2xl liquid-glass-sub hover:bg-white/10 liquid-text-primary text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${scanningGames ? 'animate-spin text-sky-400' : ''}`} />
-                    {tr('Rescan PC', 'Reescanear PC')}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={Boolean(syncingGameId)}
+                      onClick={() => {
+                        setIsGameScannerOpen(false)
+                        handleOpenCreateModal()
+                      }}
+                      className="px-3.5 py-2 rounded-2xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-300 text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-50"
+                      title={tr('Add a game save manually', 'Agregar un save de juego manualmente')}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {tr('Add manually', 'Agregar manual')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={scanningGames}
+                      onClick={runGameSavesScan}
+                      className="px-3.5 py-2 rounded-2xl liquid-glass-sub hover:bg-white/10 liquid-text-primary text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${scanningGames ? 'animate-spin text-sky-400' : ''}`} />
+                      {tr('Rescan PC', 'Reescanear PC')}
+                    </button>
+                  </>
                 )}
 
                 {gameScannerStep === 'configure' && (
