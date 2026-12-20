@@ -609,38 +609,65 @@ export const App: React.FC = () => {
       return
     }
 
+    const tasks = selected.map((sync) => ({
+      sync,
+      targetPath: (manualPathInputs[sync.id] || '').trim(),
+      assignOnly: Boolean(cloudFileAssignOnlyMap[sync.id]),
+    }))
+
+    const missingPaths = tasks.filter((t) => !t.targetPath)
+    if (missingPaths.length > 0) {
+      showBanner(
+        'error',
+        missingPaths
+          .map((t) => `${t.sync.name}: ${tr('Missing local folder path', 'Falta asignar carpeta local')}`)
+          .join(' | ')
+      )
+      return
+    }
+
+    // Cerrar el modal inmediatamente y volver a la pantalla principal mientras se sincroniza
+    setIsCloudSyncsModalOpen(false)
+    setCloudFileStep('select')
+    setSelectedCloudFileIds([])
+    setCloudFileAssignOnlyMap({})
+    setIsSettingsMenuOpen(false)
+    setEditingGameSyncId(null)
     setBusyAction('cloud-files-batch')
     setStatusMessage(null)
+
     let pulledCount = 0
     let assignedOnlyCount = 0
     let latestConfig: AppConfig | null = config
-    const succeededIds: string[] = []
     const errors: string[] = []
+    const toPull: SyncMetadata[] = []
 
     try {
-      for (const sync of selected) {
-        const targetPath = (manualPathInputs[sync.id] || '').trim()
-        if (!targetPath) {
-          errors.push(`${sync.name}: ${tr('Missing local folder path', 'Falta asignar carpeta local')}`)
-          continue
-        }
-
-        const assignOnly = Boolean(cloudFileAssignOnlyMap[sync.id])
-        setSyncingCloudFileId(sync.id)
+      // Primero vincular todas las rutas para que aparezcan de inmediato en la pantalla principal
+      for (const task of tasks) {
+        setSyncingCloudFileId(task.sync.id)
         try {
-          const assignedCfg = await window.syncApi.assignLocalFolder(sync.id, targetPath)
+          const assignedCfg = await window.syncApi.assignLocalFolder(task.sync.id, task.targetPath)
           latestConfig = assignedCfg
           setConfig(assignedCfg)
-
-          if (assignOnly) {
+          if (task.assignOnly) {
             assignedOnlyCount++
           } else {
-            const pullRes = await window.syncApi.pullSync(sync.id)
-            latestConfig = pullRes.config
-            setConfig(pullRes.config)
-            pulledCount++
+            toPull.push(task.sync)
           }
-          succeededIds.push(sync.id)
+        } catch (err: unknown) {
+          errors.push(`${task.sync.name}: ${err instanceof Error ? err.message : 'Error'}`)
+        }
+      }
+
+      // Luego descargar (pull) las sincronizaciones que no marcaron "solo guardar ruta"
+      for (const sync of toPull) {
+        setSyncingCloudFileId(sync.id)
+        try {
+          const pullRes = await window.syncApi.pullSync(sync.id)
+          latestConfig = pullRes.config
+          setConfig(pullRes.config)
+          pulledCount++
         } catch (err: unknown) {
           errors.push(`${sync.name}: ${err instanceof Error ? err.message : 'Error'}`)
         }
@@ -648,10 +675,6 @@ export const App: React.FC = () => {
 
       await refreshMetadatas(latestConfig)
       if (errors.length === 0) {
-        setSelectedCloudFileIds([])
-        setCloudFileAssignOnlyMap({})
-        setCloudFileStep('select')
-        setIsCloudSyncsModalOpen(false)
         if (pulledCount > 0 && assignedOnlyCount > 0) {
           showBanner(
             'success',
@@ -678,10 +701,6 @@ export const App: React.FC = () => {
           )
         }
       } else {
-        if (succeededIds.length > 0) {
-          const doneSet = new Set(succeededIds)
-          setSelectedCloudFileIds((prev) => prev.filter((id) => !doneSet.has(id)))
-        }
         const totalOk = pulledCount + assignedOnlyCount
         showBanner('error', `${tr('Completed', 'Completadas')}: ${totalOk}. ${errors.join(' | ')}`)
       }
@@ -699,36 +718,54 @@ export const App: React.FC = () => {
       return
     }
 
+    const tasks = selected.map((sync) => {
+      const manual = (manualPathInputs[sync.id] || '').trim()
+      const auto = autoSaveMatches[sync.id]?.localPath || ''
+      return { sync, targetPath: manual || auto }
+    })
+
+    const missingPaths = tasks.filter((t) => !t.targetPath)
+    if (missingPaths.length > 0) {
+      showBanner(
+        'error',
+        missingPaths
+          .map((t) => `${t.sync.name}: ${tr('Missing local path', 'Falta asignar ruta local')}`)
+          .join(' | ')
+      )
+      return
+    }
+
+    // Cerrar el modal inmediatamente y volver a la pantalla principal mientras se sincroniza
+    setIsCloudSyncsModalOpen(false)
+    setCloudGameStep('select')
+    setSelectedCloudGameIds([])
+    setIsSettingsMenuOpen(false)
+    setEditingGameSyncId(null)
     setBusyAction('cloud-games-batch')
     setStatusMessage(null)
+
     let linkedCount = 0
+    let latestConfig: AppConfig | null = config
     const errors: string[] = []
 
     try {
-      for (const sync of selected) {
-        const manual = (manualPathInputs[sync.id] || '').trim()
-        const auto = autoSaveMatches[sync.id]?.localPath || ''
-        const targetPath = manual || auto
-        if (!targetPath) {
-          errors.push(`${sync.name}: ${tr('Missing local path', 'Falta asignar ruta local')}`)
-          continue
-        }
-
-        setSyncingCloudGameId(sync.id)
+      for (const task of tasks) {
+        setSyncingCloudGameId(task.sync.id)
         try {
-          await window.syncApi.assignLocalFolder(sync.id, targetPath)
-          const pullRes = await window.syncApi.pullSync(sync.id)
+          const assignedCfg = await window.syncApi.assignLocalFolder(task.sync.id, task.targetPath)
+          latestConfig = assignedCfg
+          setConfig(assignedCfg)
+          const pullRes = await window.syncApi.pullSync(task.sync.id)
+          latestConfig = pullRes.config
           setConfig(pullRes.config)
           linkedCount++
         } catch (err: unknown) {
-          errors.push(`${sync.name}: ${err instanceof Error ? err.message : 'Error'}`)
+          errors.push(`${task.sync.name}: ${err instanceof Error ? err.message : 'Error'}`)
         }
       }
 
-      await refreshMetadatas()
+      await refreshMetadatas(latestConfig)
       if (errors.length === 0) {
-        setSelectedCloudGameIds([])
-        setIsCloudSyncsModalOpen(false)
         showBanner(
           'success',
           tr(
@@ -1468,7 +1505,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.3'}
+                v{config?.appVersion || '1.5.4'}
               </p>
             </div>
           </div>
@@ -2957,7 +2994,11 @@ export const App: React.FC = () => {
       )}
 
       {/* Progress Bar Banner (cuando el cuadro modal de creación no está abierto) */}
-      {(progress || busyAction === 'create') && !isCreateModalOpen && (
+      {(progress ||
+        busyAction === 'create' ||
+        busyAction === 'cloud-files-batch' ||
+        busyAction === 'cloud-games-batch') &&
+        !isCreateModalOpen && (
         <div className="liquid-glass border-x-0 border-t-0 px-6 py-3 z-20">
           <div className="max-w-6xl mx-auto flex flex-col gap-1.5">
             <div className="flex items-center justify-between text-xs">
@@ -2966,10 +3007,16 @@ export const App: React.FC = () => {
                 <span className="font-bold liquid-text-primary flex-shrink-0">
                   {progress
                     ? `[${progress.operation.toUpperCase()}] ${progress.syncName}:`
-                    : '[PUSH] Sincronizando:'}
+                    : busyAction === 'create'
+                      ? '[PUSH] Sincronizando:'
+                      : `[PULL] ${tr('Syncing:', 'Sincronizando:')}`}
                 </span>
                 <span className="liquid-text-secondary flex-shrink-0">
-                  {progress ? progress.phase : 'Subiendo archivos a la nube con rclone...'}
+                  {progress
+                    ? progress.phase
+                    : busyAction === 'create'
+                      ? 'Subiendo archivos a la nube con rclone...'
+                      : tr('Preparing synchronization with rclone...', 'Preparando sincronización con rclone...')}
                 </span>
                 {progress?.detail && (
                   <span className="liquid-text-muted font-mono truncate">({progress.detail})</span>
