@@ -1505,7 +1505,7 @@ export const App: React.FC = () => {
                 SyncSeinen
               </h1>
               <p className="text-[11px] liquid-text-muted font-mono truncate">
-                v{config?.appVersion || '1.5.4'}
+                v{config?.appVersion || '1.5.5'}
               </p>
             </div>
           </div>
@@ -1943,7 +1943,7 @@ export const App: React.FC = () => {
                                     </span>
                                   ) : (
                                     <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-black/70 text-emerald-300 border border-emerald-400/40 backdrop-blur-md truncate">
-                                      PC
+                                      {game.systemName || 'PC'}
                                     </span>
                                   )}
                                 </div>

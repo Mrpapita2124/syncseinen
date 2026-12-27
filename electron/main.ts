@@ -2042,6 +2042,7 @@ interface ParsedLudusaviFileRule {
 interface ParsedLudusaviGame {
   name: string
   steamId: number | null
+  gogIds: string[]
   files: ParsedLudusaviFileRule[]
   installDirs: string[]
 }
@@ -2134,16 +2135,20 @@ async function ensureLudusaviManifestGames(): Promise<ParsedLudusaviGame[]> {
     const indent = line.search(/\S/)
     if (indent === 0) {
       if (currentGame && currentGame.files.length > 0) games.push(currentGame)
-      currentGame = { name: unquoteYamlKey(line), steamId: null, files: [], installDirs: [] }
+      currentGame = { name: unquoteYamlKey(line), steamId: null, gogIds: [], files: [], installDirs: [] }
       section = ''
       currentFile = null
+      fileSubSection = ''
     } else if (indent === 2 && currentGame) {
       const trimmed = line.trim()
       if (trimmed === 'files:') section = 'files'
       else if (trimmed === 'steam:') section = 'steam'
+      else if (trimmed === 'gog:') section = 'gog'
+      else if (trimmed === 'id:') section = 'id'
       else if (trimmed === 'installDir:') section = 'installDir'
       else section = 'other'
       currentFile = null
+      fileSubSection = ''
     } else if (indent === 4 && currentGame) {
       if (section === 'files') {
         const cleaned = line.trim().replace(/:\s*\{\}\s*$/, ':')
@@ -2153,16 +2158,26 @@ async function ensureLudusaviManifestGames(): Promise<ParsedLudusaviGame[]> {
       } else if (section === 'steam') {
         const m = line.trim().match(/^id:\s*(\d+)/)
         if (m) currentGame.steamId = Number(m[1])
+      } else if (section === 'gog') {
+        const m = line.trim().match(/^id:\s*(\d+)/)
+        if (m && !currentGame.gogIds.includes(m[1])) currentGame.gogIds.push(m[1])
+      } else if (section === 'id') {
+        fileSubSection = line.trim() === 'gogExtra:' ? 'gogExtra' : ''
       } else if (section === 'installDir') {
         const cleaned = line.trim().replace(/:\s*\{\}\s*$/, ':')
         const dirName = unquoteYamlKey(cleaned)
         if (dirName) currentGame.installDirs.push(dirName)
       }
-    } else if (indent === 6 && currentFile && section === 'files') {
+    } else if (indent === 6 && currentGame) {
       const trimmed = line.trim()
-      if (trimmed === 'tags:') fileSubSection = 'tags'
-      else if (trimmed === 'when:') fileSubSection = 'when'
-      else fileSubSection = ''
+      if (currentFile && section === 'files') {
+        if (trimmed === 'tags:') fileSubSection = 'tags'
+        else if (trimmed === 'when:') fileSubSection = 'when'
+        else fileSubSection = ''
+      } else if (section === 'id' && fileSubSection === 'gogExtra' && trimmed.startsWith('- ')) {
+        const gid = trimmed.slice(2).trim().replace(/^["']|["']$/g, '')
+        if (gid && !currentGame.gogIds.includes(gid)) currentGame.gogIds.push(gid)
+      }
     } else if (indent >= 8 && currentFile && section === 'files') {
       const trimmed = line.trim()
       if (fileSubSection === 'tags' && trimmed.startsWith('- ')) {
@@ -3387,6 +3402,1026 @@ function scanEmulatorSavesWithEmuAtlasAndEmuVault(ctx: {
   return results
 }
 
+interface LinuxWinePrefixContext {
+  prefixRoot: string
+  driveC: string
+  userDirs: string[]
+  programData: string
+  winPublic: string
+  winDir: string
+  isShared: boolean
+}
+
+interface LinuxInstalledGame {
+  key: string
+  name: string
+  steamId: number | null
+  gogId: string | null
+  storeGameId: string | null
+  installPath: string | null
+  prefix: LinuxWinePrefixContext | null
+  storeLabel: string
+  isLinuxNative: boolean
+  isSteam: boolean
+}
+
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath)
+  } catch {
+    return path.resolve(targetPath)
+  }
+}
+
+function readJsonFileSafe<T = unknown>(filePath: string): T | null {
+  try {
+    if (!fs.existsSync(filePath)) return null
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T
+  } catch {
+    return null
+  }
+}
+
+function resolveWinePrefixContext(
+  prefixDir: string,
+  osUserName: string,
+  isShared = false
+): LinuxWinePrefixContext | null {
+  if (!prefixDir || !fs.existsSync(prefixDir)) return null
+  let driveC = path.join(prefixDir, 'drive_c')
+  if (!fs.existsSync(driveC)) {
+    const pfxDriveC = path.join(prefixDir, 'pfx', 'drive_c')
+    if (fs.existsSync(pfxDriveC)) {
+      driveC = pfxDriveC
+    } else {
+      return null
+    }
+  }
+  const realDriveC = safeRealpath(driveC)
+  const usersRoot = path.join(realDriveC, 'users')
+  const userDirs: string[] = []
+  const seenUsers = new Set<string>()
+  const addUserDir = (u: string) => {
+    if (!fs.existsSync(u)) return
+    const real = safeRealpath(u)
+    if (!seenUsers.has(real)) {
+      seenUsers.add(real)
+      userDirs.push(real)
+    }
+  }
+
+  addUserDir(path.join(usersRoot, 'steamuser'))
+  if (osUserName) addUserDir(path.join(usersRoot, osUserName))
+  try {
+    if (fs.existsSync(usersRoot)) {
+      for (const e of fs.readdirSync(usersRoot, { withFileTypes: true })) {
+        const low = e.name.toLowerCase()
+        if (low === 'public' || low === 'default' || low.startsWith('.')) continue
+        const full = path.join(usersRoot, e.name)
+        try {
+          if (fs.statSync(full).isDirectory()) addUserDir(full)
+        } catch {
+          // ignore broken symlink
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return {
+    prefixRoot: safeRealpath(prefixDir),
+    driveC: realDriveC,
+    userDirs,
+    programData: path.join(realDriveC, 'ProgramData'),
+    winPublic: path.join(usersRoot, 'Public'),
+    winDir: path.join(realDriveC, 'windows'),
+    isShared,
+  }
+}
+
+function discoverSteamRoots(home: string): string[] {
+  const candidates: string[] =
+    process.platform === 'linux'
+      ? [
+          path.join(home, '.local', 'share', 'Steam'),
+          path.join(home, '.steam', 'steam'),
+          path.join(home, '.steam', 'root'),
+          path.join(home, '.var', 'app', 'com.valvesoftware.Steam', '.local', 'share', 'Steam'),
+        ]
+      : [
+          'C:\\Program Files (x86)\\Steam',
+          'C:\\Program Files\\Steam',
+          'D:\\Steam',
+          'D:\\SteamLibrary',
+          'E:\\SteamLibrary',
+          'F:\\SteamLibrary',
+        ]
+
+  if (process.platform === 'linux') {
+    const launcherCfgPaths = [
+      path.join(home, '.local', 'share', 'heronite', 'config.json'),
+      path.join(home, '.config', 'heronite', 'config.json'),
+      path.join(home, '.config', 'heroic', 'config.json'),
+      path.join(home, '.var', 'app', 'com.heroicgameslauncher.hgl', 'config', 'heroic', 'config.json'),
+    ]
+    for (const cfgPath of launcherCfgPaths) {
+      const cfg = readJsonFileSafe<{ defaultSettings?: { defaultSteamPath?: string } }>(cfgPath)
+      const sp = cfg?.defaultSettings?.defaultSteamPath
+      if (sp && typeof sp === 'string') candidates.push(sp)
+    }
+
+    const mediaRoot = '/run/media'
+    if (fs.existsSync(mediaRoot)) {
+      try {
+        for (const entry of fs.readdirSync(mediaRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue
+          const p1 = path.join(mediaRoot, entry.name)
+          candidates.push(p1, path.join(p1, 'SteamLibrary'))
+          try {
+            for (const sub of fs.readdirSync(p1, { withFileTypes: true })) {
+              if (!sub.isDirectory()) continue
+              const p2 = path.join(p1, sub.name)
+              candidates.push(p2, path.join(p2, 'SteamLibrary'))
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const roots: string[] = []
+  const seen = new Set<string>()
+  const addRoot = (dir: string) => {
+    if (!dir || !fs.existsSync(dir)) return
+    const steamapps = path.join(dir, 'steamapps')
+    if (!fs.existsSync(steamapps)) return
+    const real = safeRealpath(dir)
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (!seen.has(key)) {
+      seen.add(key)
+      roots.push(real)
+    }
+  }
+
+  for (const c of candidates) addRoot(c)
+
+  for (const sr of [...roots]) {
+    const vdf = path.join(sr, 'steamapps', 'libraryfolders.vdf')
+    if (fs.existsSync(vdf)) {
+      try {
+        const content = fs.readFileSync(vdf, 'utf-8')
+        const matches = content.matchAll(/"path"\s+"([^"]+)"/g)
+        for (const m of matches) {
+          const libPath = m[1].replace(/\\\\/g, '\\').trim()
+          addRoot(libPath)
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return roots
+}
+
+const STEAM_TOOL_NAME_REGEX =
+  /^(proton\b|steam linux runtime|steamworks common redistributables|steamvr\b|lossless scaling\b|wallpaper engine\b|steam controller)/i
+
+function discoverInstalledSteamGamesLinux(
+  steamRoots: string[],
+  osUserName: string
+): LinuxInstalledGame[] {
+  const results: LinuxInstalledGame[] = []
+  const seenAppIds = new Set<number>()
+
+  for (const sr of steamRoots) {
+    const steamapps = path.join(sr, 'steamapps')
+    if (!fs.existsSync(steamapps)) continue
+    let entries: fs.Dirent[] = []
+    try {
+      entries = fs.readdirSync(steamapps, { withFileTypes: true })
+    } catch {
+      continue
+    }
+
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.startsWith('appmanifest_') || !entry.name.endsWith('.acf')) {
+        continue
+      }
+      try {
+        const text = fs.readFileSync(path.join(steamapps, entry.name), 'utf-8')
+        const appidM = text.match(/"appid"\s+"(\d+)"/)
+        const nameM = text.match(/"name"\s+"([^"]+)"/)
+        const installDirM = text.match(/"installdir"\s+"([^"]+)"/)
+        if (!appidM || !nameM) continue
+        const appid = Number(appidM[1])
+        const name = nameM[1].trim()
+        if (!appid || !name || seenAppIds.has(appid)) continue
+        if (STEAM_TOOL_NAME_REGEX.test(name)) continue
+        seenAppIds.add(appid)
+
+        const installPathCandidate = installDirM
+          ? path.join(steamapps, 'common', installDirM[1].trim())
+          : null
+        const installPath =
+          installPathCandidate && fs.existsSync(installPathCandidate) ? installPathCandidate : null
+
+        let prefix: LinuxWinePrefixContext | null = null
+        for (const lib of [sr, ...steamRoots]) {
+          const compatDir = path.join(lib, 'steamapps', 'compatdata', String(appid))
+          const ctx = resolveWinePrefixContext(compatDir, osUserName, false)
+          if (ctx) {
+            prefix = ctx
+            break
+          }
+        }
+
+        results.push({
+          key: `steam:${appid}`,
+          name,
+          steamId: appid,
+          gogId: null,
+          storeGameId: String(appid),
+          installPath,
+          prefix,
+          storeLabel: prefix ? 'Steam / Proton' : 'Steam / Linux',
+          isLinuxNative: !prefix,
+          isSteam: true,
+        })
+      } catch {
+        // ignore broken acf
+      }
+    }
+  }
+
+  return results
+}
+
+function discoverHeroniteAndHeroicGamesLinux(
+  home: string,
+  osUserName: string
+): {
+  games: LinuxInstalledGame[]
+  extraPrefixes: Array<{ label: string; prefix: LinuxWinePrefixContext }>
+} {
+  const launcherRoots: Array<{ label: string; dir: string }> = [
+    { label: 'Heronite', dir: path.join(home, '.local', 'share', 'heronite') },
+    { label: 'Heronite', dir: path.join(home, '.config', 'heronite') },
+    {
+      label: 'Heronite',
+      dir: path.join(home, '.var', 'app', 'app.heronite.Heronite', 'data', 'heronite'),
+    },
+    {
+      label: 'Heronite',
+      dir: path.join(home, '.var', 'app', 'app.heronite.Heronite', 'config', 'heronite'),
+    },
+    { label: 'Heroic', dir: path.join(home, '.config', 'heroic') },
+    {
+      label: 'Heroic',
+      dir: path.join(home, '.var', 'app', 'com.heroicgameslauncher.hgl', 'config', 'heroic'),
+    },
+  ].filter((r) => fs.existsSync(r.dir))
+
+  const games: LinuxInstalledGame[] = []
+  const seenKeys = new Set<string>()
+  const extraPrefixes: Array<{ label: string; prefix: LinuxWinePrefixContext }> = []
+  const seenExtraPrefixes = new Set<string>()
+
+  const isSharedPrefixName = (dirPath: string) => {
+    const base = path.basename(dirPath).toLowerCase()
+    return /^(shared|default|ubisoft|ea\s*app|battle\.?net|epic|gog|amazon|heroic|heronite)/.test(base)
+  }
+
+  for (const launcher of launcherRoots) {
+    const cfg = readJsonFileSafe<{
+      defaultSettings?: {
+        defaultWinePrefix?: string
+        defaultWinePrefixDir?: string
+        winePrefix?: string
+        defaultInstallPath?: string
+      }
+    }>(path.join(launcher.dir, 'config.json'))
+
+    const defaultPrefixBase =
+      cfg?.defaultSettings?.defaultWinePrefixDir ||
+      cfg?.defaultSettings?.defaultWinePrefix ||
+      path.join(home, 'Games', launcher.label, 'Prefixes')
+    const sharedWinePrefix = cfg?.defaultSettings?.winePrefix || ''
+
+    // Leer GamesConfig/<appName>.json -> winePrefix
+    const gamePrefixMap = new Map<string, string>()
+    const gamesConfigDir = path.join(launcher.dir, 'GamesConfig')
+    if (fs.existsSync(gamesConfigDir)) {
+      try {
+        for (const e of fs.readdirSync(gamesConfigDir, { withFileTypes: true })) {
+          if (!e.isFile() || !e.name.endsWith('.json')) continue
+          const appName = e.name.slice(0, -5)
+          const parsed = readJsonFileSafe<Record<string, { winePrefix?: string }>>(
+            path.join(gamesConfigDir, e.name)
+          )
+          const wp = parsed?.[appName]?.winePrefix
+          if (wp && typeof wp === 'string') {
+            gamePrefixMap.set(appName, wp)
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Leer local_library/library.json de Heronite para enriquecer source/storeGameId/steamAppId
+    const localLibMap = new Map<
+      string,
+      { title?: string; source?: string; runner?: string; storeGameId?: string; steamAppId?: string }
+    >()
+    const localLib = readJsonFileSafe<{
+      games?: Record<
+        string,
+        {
+          appName?: string
+          title?: string
+          source?: string
+          runner?: string
+          storeGameId?: string
+          steamAppId?: string
+        }
+      >
+    }>(path.join(launcher.dir, 'local_library', 'library.json'))
+    if (localLib?.games && typeof localLib.games === 'object') {
+      for (const item of Object.values(localLib.games)) {
+        if (item?.appName) localLibMap.set(item.appName, item)
+      }
+    }
+
+    // Indexar subdirectorios reales dentro de defaultPrefixBase para match insensible a mayúsculas
+    const prefixDirLookup = new Map<string, string>()
+    if (defaultPrefixBase && fs.existsSync(defaultPrefixBase)) {
+      try {
+        for (const e of fs.readdirSync(defaultPrefixBase, { withFileTypes: true })) {
+          if (!e.isDirectory()) continue
+          const full = path.join(defaultPrefixBase, e.name)
+          prefixDirLookup.set(e.name.toLowerCase(), full)
+          prefixDirLookup.set(normalizeGameMatchKey(e.name), full)
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const resolveGamePrefix = (
+      appName: string,
+      title: string,
+      folderName?: string | null
+    ): LinuxWinePrefixContext | null => {
+      const candidates: Array<{ dir: string; shared: boolean }> = []
+      const explicit = gamePrefixMap.get(appName)
+      if (explicit) {
+        candidates.push({ dir: explicit, shared: isSharedPrefixName(explicit) })
+      }
+      for (const key of [
+        title.toLowerCase(),
+        normalizeGameMatchKey(title),
+        (folderName || '').toLowerCase(),
+        normalizeGameMatchKey(folderName || ''),
+        appName.toLowerCase(),
+      ]) {
+        if (!key) continue
+        const found = prefixDirLookup.get(key)
+        if (found) candidates.push({ dir: found, shared: isSharedPrefixName(found) })
+      }
+      if (sharedWinePrefix) {
+        candidates.push({ dir: sharedWinePrefix, shared: true })
+      }
+
+      for (const c of candidates) {
+        const ctx = resolveWinePrefixContext(c.dir, osUserName, c.shared)
+        if (ctx) return ctx
+      }
+      return null
+    }
+
+    const pushGame = (item: LinuxInstalledGame) => {
+      if (seenKeys.has(item.key)) return
+      seenKeys.add(item.key)
+      games.push(item)
+    }
+
+    // 1. Epic Games (Legendary)
+    const epicInstalledPaths = [
+      path.join(launcher.dir, 'legendaryConfig', 'legendary', 'installed.json'),
+      path.join(home, '.config', 'legendary', 'installed.json'),
+    ]
+    for (const p of epicInstalledPaths) {
+      const installed = readJsonFileSafe<
+        Record<
+          string,
+          { app_name?: string; title?: string; install_path?: string; platform?: string }
+        >
+      >(p)
+      if (!installed || typeof installed !== 'object') continue
+      for (const [appKey, info] of Object.entries(installed)) {
+        if (!info || typeof info !== 'object') continue
+        const appName = info.app_name || appKey
+        const title = info.title || localLibMap.get(appName)?.title || appName
+        const installPath =
+          info.install_path && fs.existsSync(info.install_path) ? info.install_path : null
+        const isLinuxNative = (info.platform || '').toLowerCase() === 'linux'
+        const prefix = isLinuxNative ? null : resolveGamePrefix(appName, title)
+        pushGame({
+          key: `${launcher.label.toLowerCase()}:epic:${appName}`,
+          name: title,
+          steamId: null,
+          gogId: null,
+          storeGameId: appName,
+          installPath,
+          prefix,
+          storeLabel: `${launcher.label} • Epic`,
+          isLinuxNative,
+          isSteam: false,
+        })
+      }
+    }
+
+    const legendaryCache = readJsonFileSafe<{
+      library?: Array<{
+        app_name?: string
+        title?: string
+        is_installed?: boolean
+        folder_name?: string
+        install?: { install_path?: string; platform?: string }
+      }>
+    }>(path.join(launcher.dir, 'store_cache', 'legendary_library.json'))
+    for (const g of legendaryCache?.library || []) {
+      if (!g?.app_name || !g.is_installed) continue
+      const title = g.title || g.app_name
+      const installPath =
+        g.install?.install_path && fs.existsSync(g.install.install_path)
+          ? g.install.install_path
+          : null
+      const isLinuxNative = (g.install?.platform || '').toLowerCase() === 'linux'
+      const prefix = isLinuxNative ? null : resolveGamePrefix(g.app_name, title, g.folder_name)
+      pushGame({
+        key: `${launcher.label.toLowerCase()}:epic:${g.app_name}`,
+        name: title,
+        steamId: null,
+        gogId: null,
+        storeGameId: g.app_name,
+        installPath,
+        prefix,
+        storeLabel: `${launcher.label} • Epic`,
+        isLinuxNative,
+        isSteam: false,
+      })
+    }
+
+    // 2. GOG
+    const gogCache = readJsonFileSafe<{
+      games?: Array<{
+        app_name?: string
+        title?: string
+        is_installed?: boolean
+        folder_name?: string
+        install?: { install_path?: string; platform?: string }
+      }>
+    }>(path.join(launcher.dir, 'store_cache', 'gog_library.json'))
+    const gogTitleById = new Map<string, { title: string; folder_name?: string }>()
+    for (const g of gogCache?.games || []) {
+      if (g?.app_name && g.title) {
+        gogTitleById.set(String(g.app_name), { title: g.title, folder_name: g.folder_name })
+      }
+    }
+
+    const gogInstalled = readJsonFileSafe<{
+      installed?: Array<{
+        appName?: string
+        app_name?: string
+        install_path?: string
+        platform?: string
+      }>
+    }>(path.join(launcher.dir, 'gog_store', 'installed.json'))
+    for (const g of gogInstalled?.installed || []) {
+      const appName = String(g?.appName || g?.app_name || '')
+      if (!appName) continue
+      const meta = gogTitleById.get(appName)
+      const title = meta?.title || localLibMap.get(appName)?.title || appName
+      const installPath =
+        g.install_path && fs.existsSync(g.install_path) ? g.install_path : null
+      const isLinuxNative = (g.platform || '').toLowerCase() === 'linux'
+      const prefix = isLinuxNative ? null : resolveGamePrefix(appName, title, meta?.folder_name)
+      pushGame({
+        key: `${launcher.label.toLowerCase()}:gog:${appName}`,
+        name: title,
+        steamId: null,
+        gogId: appName,
+        storeGameId: appName,
+        installPath,
+        prefix,
+        storeLabel: `${launcher.label} • GOG`,
+        isLinuxNative,
+        isSteam: false,
+      })
+    }
+
+    for (const g of gogCache?.games || []) {
+      if (!g?.app_name || !g.is_installed) continue
+      const appName = String(g.app_name)
+      const title = g.title || appName
+      const installPath =
+        g.install?.install_path && fs.existsSync(g.install.install_path)
+          ? g.install.install_path
+          : null
+      const isLinuxNative = (g.install?.platform || '').toLowerCase() === 'linux'
+      const prefix = isLinuxNative ? null : resolveGamePrefix(appName, title, g.folder_name)
+      pushGame({
+        key: `${launcher.label.toLowerCase()}:gog:${appName}`,
+        name: title,
+        steamId: null,
+        gogId: appName,
+        storeGameId: appName,
+        installPath,
+        prefix,
+        storeLabel: `${launcher.label} • GOG`,
+        isLinuxNative,
+        isSteam: false,
+      })
+    }
+
+    // 3. Amazon Games (Nile)
+    const nileCache = readJsonFileSafe<{
+      library?: Array<{
+        app_name?: string
+        title?: string
+        is_installed?: boolean
+        folder_name?: string
+        install?: { install_path?: string; platform?: string }
+      }>
+    }>(path.join(launcher.dir, 'store_cache', 'nile_library.json'))
+    const nileTitleById = new Map<string, { title: string; folder_name?: string }>()
+    for (const g of nileCache?.library || []) {
+      if (g?.app_name && g.title) {
+        nileTitleById.set(String(g.app_name), { title: g.title, folder_name: g.folder_name })
+      }
+    }
+
+    const nileInstalledPaths = [
+      path.join(launcher.dir, 'nile_config', 'nile', 'installed.json'),
+      path.join(home, '.config', 'nile', 'installed.json'),
+    ]
+    for (const p of nileInstalledPaths) {
+      const raw = readJsonFileSafe<
+        | Array<{ id?: string; app_name?: string; path?: string; install_path?: string }>
+        | Record<string, { id?: string; path?: string; install_path?: string }>
+      >(p)
+      if (!raw) continue
+      const list = Array.isArray(raw)
+        ? raw
+        : Object.entries(raw).map(([k, v]) => ({ id: k, ...(v || {}) }))
+      for (const g of list) {
+        const appName = String(g?.id || (g as { app_name?: string })?.app_name || '')
+        if (!appName) continue
+        const meta = nileTitleById.get(appName)
+        const title = meta?.title || localLibMap.get(appName)?.title || appName
+        const rawPath = g.path || g.install_path
+        const installPath = rawPath && fs.existsSync(rawPath) ? rawPath : null
+        const prefix = resolveGamePrefix(appName, title, meta?.folder_name)
+        pushGame({
+          key: `${launcher.label.toLowerCase()}:amazon:${appName}`,
+          name: title,
+          steamId: null,
+          gogId: null,
+          storeGameId: appName,
+          installPath,
+          prefix,
+          storeLabel: `${launcher.label} • Amazon`,
+          isLinuxNative: false,
+          isSteam: false,
+        })
+      }
+    }
+
+    for (const g of nileCache?.library || []) {
+      if (!g?.app_name || !g.is_installed) continue
+      const appName = String(g.app_name)
+      const title = g.title || appName
+      const installPath =
+        g.install?.install_path && fs.existsSync(g.install.install_path)
+          ? g.install.install_path
+          : null
+      const prefix = resolveGamePrefix(appName, title, g.folder_name)
+      pushGame({
+        key: `${launcher.label.toLowerCase()}:amazon:${appName}`,
+        name: title,
+        steamId: null,
+        gogId: null,
+        storeGameId: appName,
+        installPath,
+        prefix,
+        storeLabel: `${launcher.label} • Amazon`,
+        isLinuxNative: false,
+        isSteam: false,
+      })
+    }
+
+    // 4. Sideload / Ubisoft / EA / Manual apps (excluyendo steam_* que ya escanea Steam)
+    const sideload = readJsonFileSafe<{
+      games?: Array<{
+        app_name?: string
+        title?: string
+        is_installed?: boolean
+        is_linux_native?: boolean
+        folder_name?: string | null
+        install?: { executable?: string; platform?: string; install_path?: string }
+      }>
+      apps?: Array<{
+        app_name?: string
+        title?: string
+        is_installed?: boolean
+        is_linux_native?: boolean
+        folder_name?: string | null
+        install?: { executable?: string; platform?: string; install_path?: string }
+      }>
+    }>(path.join(launcher.dir, 'sideload_apps', 'library.json'))
+    const sideloadList = [...(sideload?.games || []), ...(sideload?.apps || [])]
+    for (const g of sideloadList) {
+      if (!g?.app_name || g.app_name.startsWith('steam_')) continue
+      if (g.is_installed === false) continue
+      const libInfo = localLibMap.get(g.app_name)
+      const title = g.title || libInfo?.title || g.app_name
+      const rawPlatform = (g.install?.platform || '').toLowerCase()
+      const isLinuxNative =
+        Boolean(g.is_linux_native) || (rawPlatform === 'linux' && !gamePrefixMap.has(g.app_name))
+      const installPathCandidate =
+        g.install?.install_path ||
+        g.folder_name ||
+        (g.install?.executable ? path.dirname(g.install.executable) : null)
+      const installPath =
+        installPathCandidate && fs.existsSync(installPathCandidate) ? installPathCandidate : null
+      const prefix = isLinuxNative ? null : resolveGamePrefix(g.app_name, title, g.folder_name)
+      const source = (libInfo?.source || '').toLowerCase()
+      let storeLabel = launcher.label
+      if (source === 'epic') storeLabel = `${launcher.label} • Epic`
+      else if (source === 'gog') storeLabel = `${launcher.label} • GOG`
+      else if (source === 'amazon') storeLabel = `${launcher.label} • Amazon`
+      else if (source === 'ubisoft') storeLabel = `${launcher.label} • Ubisoft`
+      else if (source === 'ea') storeLabel = `${launcher.label} • EA`
+      else if (source === 'recomp') storeLabel = `${launcher.label} • Recomp`
+
+      pushGame({
+        key: `${launcher.label.toLowerCase()}:sideload:${g.app_name}`,
+        name: title,
+        steamId: libInfo?.steamAppId ? Number(libInfo.steamAppId) || null : null,
+        gogId: null,
+        storeGameId: libInfo?.storeGameId || g.app_name,
+        installPath,
+        prefix,
+        storeLabel,
+        isLinuxNative,
+        isSteam: false,
+      })
+    }
+
+    // 5. Prefijos standalone / compartidos en defaultPrefixBase (ej. shared, Ubisoft Connect, etc.)
+    const prefixCandidatesToRegister: string[] = []
+    if (sharedWinePrefix && fs.existsSync(sharedWinePrefix)) {
+      prefixCandidatesToRegister.push(sharedWinePrefix)
+    }
+    if (defaultPrefixBase && fs.existsSync(defaultPrefixBase)) {
+      try {
+        for (const e of fs.readdirSync(defaultPrefixBase, { withFileTypes: true })) {
+          if (e.isDirectory()) {
+            prefixCandidatesToRegister.push(path.join(defaultPrefixBase, e.name))
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    for (const pdir of prefixCandidatesToRegister) {
+      const ctx = resolveWinePrefixContext(pdir, osUserName, isSharedPrefixName(pdir))
+      if (!ctx) continue
+      if (seenExtraPrefixes.has(ctx.driveC)) continue
+      seenExtraPrefixes.add(ctx.driveC)
+      const baseLower = path.basename(pdir).toLowerCase()
+      const label = baseLower.includes('ubisoft')
+        ? `${launcher.label} • Ubisoft`
+        : baseLower.includes('ea')
+          ? `${launcher.label} • EA`
+          : launcher.label
+      extraPrefixes.push({ label, prefix: ctx })
+    }
+  }
+
+  // Si varios juegos apuntan al mismo prefijo, marcarlo como compartido
+  const prefixUsageCount = new Map<string, number>()
+  for (const g of games) {
+    if (g.prefix) {
+      prefixUsageCount.set(g.prefix.driveC, (prefixUsageCount.get(g.prefix.driveC) || 0) + 1)
+    }
+  }
+  for (const g of games) {
+    if (g.prefix && (prefixUsageCount.get(g.prefix.driveC) || 0) > 1) {
+      g.prefix.isShared = true
+    }
+  }
+
+  return { games, extraPrefixes }
+}
+
+const WINE_PREFIX_IGNORE_DIRS = new Set([
+  'microsoft',
+  'steam',
+  'valve',
+  'vulkan',
+  'nvidia',
+  'amd',
+  'temp',
+  'cache',
+  'packages',
+  'windows',
+  'crashdumps',
+  'intel',
+  'google',
+  'pip',
+  'wine',
+  'openxr',
+  'khronos',
+  'directx',
+  'd3dscache',
+  'mesa',
+  'mesa_shader_cache',
+  'fontconfig',
+  'dxvk',
+  'vkd3d',
+  'my games',
+  'public',
+  'templates',
+  'package cache',
+  'unrealengine',
+  'crashreportclient',
+  'epic',
+  'epic games',
+  'ubisoft',
+  'ubisoft game launcher',
+  'downloads',
+  'music',
+  'pictures',
+  'videos',
+  'desktop',
+  'favorites',
+  'contacts',
+  'links',
+  'searches',
+  'appdata',
+  'local settings',
+  'application data',
+  'my documents',
+  'common files',
+  'internet explorer',
+  'windows nt',
+  'windows media player',
+])
+
+function getPrefixSearchRoots(prefix: LinuxWinePrefixContext): string[] {
+  const roots: string[] = []
+  for (const u of prefix.userDirs) {
+    roots.push(
+      path.join(u, 'Saved Games'),
+      path.join(u, 'Documents', 'My Games'),
+      path.join(u, 'Documents'),
+      path.join(u, 'AppData', 'LocalLow'),
+      path.join(u, 'AppData', 'Local'),
+      path.join(u, 'AppData', 'Roaming')
+    )
+  }
+  roots.push(prefix.programData)
+  return roots
+}
+
+function collectPrefixTopFolderNames(prefix: LinuxWinePrefixContext): Set<string> {
+  const names = new Set<string>()
+  for (const root of getPrefixSearchRoots(prefix)) {
+    if (!fs.existsSync(root)) continue
+    try {
+      for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+        const low = e.name.toLowerCase()
+        if (low.startsWith('.') || WINE_PREFIX_IGNORE_DIRS.has(low)) continue
+        const full = path.join(root, e.name)
+        try {
+          if (!fs.statSync(full).isDirectory()) continue
+        } catch {
+          continue
+        }
+        names.add(low)
+        // También recoger un nivel hijo (ej. PopCap Games/PlantsVsZombies, SEGA/SonicSuperstars)
+        try {
+          for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+            const subLow = sub.name.toLowerCase()
+            if (subLow.startsWith('.') || WINE_PREFIX_IGNORE_DIRS.has(subLow)) continue
+            names.add(subLow)
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return names
+}
+
+function getPrefixForbiddenRoots(prefix: LinuxWinePrefixContext): string[] {
+  const list: string[] = [
+    prefix.prefixRoot,
+    prefix.driveC,
+    path.join(prefix.driveC, 'users'),
+    prefix.winPublic,
+    prefix.programData,
+    prefix.winDir,
+  ]
+  for (const u of prefix.userDirs) {
+    list.push(
+      u,
+      path.join(u, 'AppData'),
+      path.join(u, 'AppData', 'Local'),
+      path.join(u, 'AppData', 'Roaming'),
+      path.join(u, 'AppData', 'LocalLow'),
+      path.join(u, 'Documents'),
+      path.join(u, 'Documents', 'My Games'),
+      path.join(u, 'Saved Games')
+    )
+  }
+  return list
+}
+
+function findSaveDirInDedicatedPrefix(
+  prefix: LinuxWinePrefixContext,
+  gameName: string
+): string | null {
+  if (prefix.isShared) return null
+  const normGame = normalizeGameMatchKey(gameName)
+  const tokens = normGame.split(/\s+/).filter((t) => t.length >= 3)
+
+  let bestPath: string | null = null
+  let bestScore = 0
+  let fallbackPath: string | null = null
+
+  const refineCandidateDir = (dirPath: string): string => {
+    // Si es un juego Unreal Engine (<Game>/Saved/SaveGames), apuntar directo a SaveGames
+    const ueSaveGames = path.join(dirPath, 'Saved', 'SaveGames')
+    if (fs.existsSync(ueSaveGames) && hasAnyRealFile(ueSaveGames, 3)) {
+      return ueSaveGames
+    }
+    // Si la carpeta solo contiene un único subdirectorio (ej. publisher/GameTitle como HARDlight/SonicDreamTeam)
+    try {
+      const entries = fs.readdirSync(dirPath, { withFileTypes: true })
+      const files = entries.filter((e) => e.isFile())
+      const dirs = entries.filter((e) => {
+        if (e.name.startsWith('.')) return false
+        if (e.isDirectory()) return true
+        if (e.isSymbolicLink()) {
+          try {
+            return fs.statSync(path.join(dirPath, e.name)).isDirectory()
+          } catch {
+            return false
+          }
+        }
+        return false
+      })
+      if (files.length === 0 && dirs.length === 1) {
+        const child = path.join(dirPath, dirs[0].name)
+        if (hasAnyRealFile(child, 3)) return child
+      }
+    } catch {
+      // ignore
+    }
+    return dirPath
+  }
+
+  for (const root of getPrefixSearchRoots(prefix)) {
+    if (!fs.existsSync(root)) continue
+    try {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        const low = entry.name.toLowerCase()
+        if (low.startsWith('.') || WINE_PREFIX_IGNORE_DIRS.has(low)) continue
+        const full = path.join(root, entry.name)
+        let isDir = entry.isDirectory()
+        if (!isDir && entry.isSymbolicLink()) {
+          try {
+            isDir = fs.statSync(full).isDirectory()
+          } catch {
+            isDir = false
+          }
+        }
+        if (!isDir || !hasAnyRealFile(full, 4)) continue
+
+        if (!fallbackPath) fallbackPath = full
+
+        const normDir = normalizeGameMatchKey(entry.name)
+        if (!normDir) continue
+        let score = 0
+        if (normDir === normGame) {
+          score = 100
+        } else if (normGame && (normDir.includes(normGame) || normGame.includes(normDir))) {
+          score = 70
+        } else {
+          const matchedTokens = tokens.filter((t) => normDir.includes(t)).length
+          if (matchedTokens > 0) score = matchedTokens * 25
+        }
+        if (score > bestScore) {
+          bestScore = score
+          bestPath = full
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const chosen = bestPath || fallbackPath
+  return chosen ? refineCandidateDir(chosen) : null
+}
+
+function findSteamUserdataOrNativeSaveLinux(
+  home: string,
+  steamRoots: string[],
+  steamId: number | null,
+  gameName: string
+): string | null {
+  // 1. Steam userdata/<uid>/<appid>/remote
+  if (steamId) {
+    for (const sr of steamRoots) {
+      const userdataDir = path.join(sr, 'userdata')
+      if (!fs.existsSync(userdataDir)) continue
+      try {
+        for (const u of fs.readdirSync(userdataDir, { withFileTypes: true })) {
+          if (!u.isDirectory()) continue
+          const remoteDir = path.join(userdataDir, u.name, String(steamId), 'remote')
+          if (fs.existsSync(remoteDir) && hasAnyRealFile(remoteDir, 3)) {
+            return remoteDir
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 2. Carpeta nativa Linux en ~/.local/share o ~/.config
+  const normGame = normalizeGameMatchKey(gameName)
+  if (!normGame || normGame.length < 4) return null
+  const tokens = normGame.split(/\s+/).filter((t) => t.length >= 3)
+  const nativeIgnore = new Set([
+    'steam',
+    'heronite',
+    'heroic',
+    'applications',
+    'icons',
+    'themes',
+    'fonts',
+    'mime',
+    'vulkan',
+    'mesa_shader_cache',
+    'sync-seinen',
+    'bedrock-on-linux',
+  ])
+  for (const base of [path.join(home, '.local', 'share'), path.join(home, '.config')]) {
+    if (!fs.existsSync(base)) continue
+    try {
+      for (const e of fs.readdirSync(base, { withFileTypes: true })) {
+        if (!e.isDirectory()) continue
+        const low = e.name.toLowerCase()
+        if (low.startsWith('.') || nativeIgnore.has(low)) continue
+        const normDir = normalizeGameMatchKey(e.name)
+        if (!normDir || normDir.length < 4) continue
+        const exactOrSub =
+          normDir === normGame ||
+          (normDir.length >= 5 && (normGame.includes(normDir) || normDir.includes(normGame)))
+        const allTokens = tokens.length > 0 && tokens.every((t) => normDir.includes(t))
+        if (exactOrSub || allTokens) {
+          const full = path.join(base, e.name)
+          // Si existe subcarpeta dedicada de saves (ej. profile/save o saves), preferirla
+          for (const sub of ['profile/save', 'saves', 'save', 'SaveGames', 'savedata']) {
+            const subPath = path.join(full, ...sub.split('/'))
+            if (fs.existsSync(subPath) && hasAnyRealFile(subPath, 3)) {
+              return subPath
+            }
+          }
+          if (hasAnyRealFile(full, 2)) return full
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null
+}
+
 async function scanInstalledGameSavesOnPc(): Promise<DetectedGameSaveItem[]> {
   const games = await ensureLudusaviManifestGames()
 
@@ -3406,10 +4441,21 @@ async function scanInstalledGameSavesOnPc(): Promise<DetectedGameSaveItem[]> {
       const entries = fs.readdirSync(norm, { withFileTypes: true })
       const map = new Map<string, { name: string; isDir: boolean; isFile: boolean }>()
       for (const e of entries) {
+        let isDir = e.isDirectory()
+        let isFile = e.isFile()
+        if (e.isSymbolicLink()) {
+          try {
+            const st = fs.statSync(path.join(norm, e.name))
+            isDir = st.isDirectory()
+            isFile = st.isFile()
+          } catch {
+            // broken symlink
+          }
+        }
         map.set(e.name.toLowerCase(), {
           name: e.name,
-          isDir: e.isDirectory(),
-          isFile: e.isFile(),
+          isDir,
+          isFile,
         })
       }
       const res = { realPath: norm, entries: map }
@@ -3647,34 +4693,7 @@ async function scanInstalledGameSavesOnPc(): Promise<DetectedGameSaveItem[]> {
     path.join(home, 'OneDrive', 'Documentos'),
   ].filter((p) => fs.existsSync(p))
 
-  const steamRoots = [
-    'C:\\Program Files (x86)\\Steam',
-    'C:\\Program Files\\Steam',
-    'D:\\Steam',
-    'D:\\SteamLibrary',
-    'E:\\SteamLibrary',
-    'F:\\SteamLibrary',
-    path.join(home, '.steam', 'steam'),
-    path.join(home, '.local', 'share', 'Steam'),
-  ].filter((p) => fs.existsSync(p))
-
-  for (const sr of [...steamRoots]) {
-    const vdf = path.join(sr, 'steamapps', 'libraryfolders.vdf')
-    if (fs.existsSync(vdf)) {
-      try {
-        const content = fs.readFileSync(vdf, 'utf-8')
-        const matches = content.matchAll(/"path"\s+"([^"]+)"/g)
-        for (const m of matches) {
-          const libPath = m[1].replace(/\\\\/g, '\\')
-          if (fs.existsSync(libPath) && !steamRoots.includes(libPath)) {
-            steamRoots.push(libPath)
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
+  const steamRoots = discoverSteamRoots(home)
 
   const forbiddenRootsSet = new Set(
     [
@@ -3707,7 +4726,333 @@ async function scanInstalledGameSavesOnPc(): Promise<DetectedGameSaveItem[]> {
     systemName: string | null
   }> = []
 
+  const seenRealPaths = new Set<string>()
+  const seenSteamIds = new Set<number>()
+  const seenNormNames = new Set<string>()
+
+  const registerDetectedGame = (item: {
+    name: string
+    searchTitle: string
+    steamId: number | null
+    localPath: string
+    ignoredPaths: string[]
+    source: 'ludusavi' | 'emuvault' | 'emuatlas'
+    emulatorName: string | null
+    systemName: string | null
+  }): boolean => {
+    const real = safeRealpath(item.localPath).toLowerCase()
+    const normName = normalizeGameMatchKey(item.name)
+    if (seenRealPaths.has(real)) return false
+    if (item.steamId && seenSteamIds.has(item.steamId)) return false
+    if (normName && seenNormNames.has(normName)) return false
+    seenRealPaths.add(real)
+    if (item.steamId) seenSteamIds.add(item.steamId)
+    if (normName) seenNormNames.add(normName)
+    rawDetected.push(item)
+    return true
+  }
+
+  // ============================================================================
+  // ESCÁNER LINUX: STEAM / PROTON + HERONITE / HEROIC (EPIC, GOG, AMAZON, SIDELOAD)
+  // ============================================================================
+  if (process.platform === 'linux') {
+    const bySteamId = new Map<number, ParsedLudusaviGame>()
+    const byGogId = new Map<string, ParsedLudusaviGame>()
+    const byNormName = new Map<string, ParsedLudusaviGame>()
+    const byInstallDir = new Map<string, ParsedLudusaviGame>()
+
+    for (const g of games) {
+      if (g.steamId && !bySteamId.has(g.steamId)) bySteamId.set(g.steamId, g)
+      for (const gid of g.gogIds) {
+        if (!byGogId.has(gid)) byGogId.set(gid, g)
+      }
+      const nk = normalizeGameMatchKey(g.name)
+      if (nk && !byNormName.has(nk)) byNormName.set(nk, g)
+      for (const dn of g.installDirs) {
+        const dk = dn.toLowerCase()
+        if (dk && !byInstallDir.has(dk)) byInstallDir.set(dk, g)
+      }
+    }
+
+    const expandAndMatchLudusaviGame = (
+      game: ParsedLudusaviGame,
+      prefix: LinuxWinePrefixContext | null,
+      installPaths: string[],
+      storeGameId: string | null,
+      onlySaveTags: boolean,
+      onlySaveLikePatterns = false
+    ): { localPath: string; ignoredPaths: string[] } | null => {
+      const combinedForbidden = new Set(forbiddenRootsSet)
+      if (prefix) {
+        for (const p of getPrefixForbiddenRoots(prefix)) {
+          combinedForbidden.add(path.resolve(p).toLowerCase())
+          combinedForbidden.add(safeRealpath(p).toLowerCase())
+        }
+      }
+
+      const matchedPaths: MatchedFsItem[] = []
+      const allBases = [...installPaths]
+      const dirNames = game.installDirs.length > 0 ? game.installDirs : [game.name]
+      for (const sr of steamRoots) {
+        for (const dn of dirNames) {
+          const cand = path.join(sr, 'steamapps', 'common', dn)
+          if (!allBases.includes(cand)) allBases.push(cand)
+        }
+      }
+
+      const runExpansion = (
+        pat: string,
+        tokens: Record<string, string[]>
+      ) => {
+        let expandedList = [pat]
+        const replaceToken = (token: string, values: string[]) => {
+          if (!expandedList.some((s) => s.includes(token))) return
+          const next: string[] = []
+          for (const item of expandedList) {
+            if (item.includes(token)) {
+              for (const v of values) next.push(item.split(token).join(v))
+            } else {
+              next.push(item)
+            }
+          }
+          expandedList = next
+        }
+
+        for (const [tok, vals] of Object.entries(tokens)) {
+          if (vals.length > 0) replaceToken(tok, vals)
+        }
+        if (expandedList.some((s) => s.includes('<'))) return
+
+        for (const exp of expandedList) {
+          for (const m of resolvePatternMatches(exp)) {
+            const normLower = path.resolve(m.fullPath).toLowerCase()
+            const realLower = safeRealpath(m.fullPath).toLowerCase()
+            if (!combinedForbidden.has(normLower) && !combinedForbidden.has(realLower)) {
+              matchedPaths.push(m)
+            }
+          }
+        }
+      }
+
+      const pfxAppData = prefix ? prefix.userDirs.map((u) => path.join(u, 'AppData', 'Roaming')) : []
+      const pfxLocalAppData = prefix ? prefix.userDirs.map((u) => path.join(u, 'AppData', 'Local')) : []
+      const pfxLocalAppDataLow = prefix ? prefix.userDirs.map((u) => path.join(u, 'AppData', 'LocalLow')) : []
+      const pfxDocs = prefix ? prefix.userDirs.map((u) => path.join(u, 'Documents')) : []
+      const effectiveStoreGameId = storeGameId || (game.steamId ? String(game.steamId) : null)
+
+      for (const f of game.files) {
+        if (onlySaveTags && f.tags.length > 0 && !f.tags.includes('save')) continue
+        if (!onlySaveTags && onlySaveLikePatterns && !/save|slot|profile|userdata/i.test(f.pattern)) {
+          continue
+        }
+        const pat = f.pattern
+        if (pat.includes('<registry>') || pat.startsWith('HKEY_')) continue
+
+        const allowsWin =
+          f.osList.length === 0 || f.osList.includes('windows') || f.osList.includes('dos')
+        const allowsLinux =
+          f.osList.length === 0 || f.osList.includes('linux') || f.osList.includes('dos')
+
+        if (allowsWin && (prefix || pat.includes('<base>') || pat.includes('<root>'))) {
+          runExpansion(pat, {
+            '<home>': prefix ? prefix.userDirs : [],
+            '<winAppData>': pfxAppData,
+            '<winLocalAppData>': pfxLocalAppData,
+            '<winLocalAppDataLow>': pfxLocalAppDataLow,
+            '<winDocuments>': pfxDocs,
+            '<winPublic>': prefix ? [prefix.winPublic] : [],
+            '<winProgramData>': prefix ? [prefix.programData] : [],
+            '<winDir>': prefix ? [prefix.winDir] : [],
+            '<osUserName>': ['steamuser', osUserName],
+            '<storeUserId>': ['*'],
+            '<storeGameId>': effectiveStoreGameId ? [effectiveStoreGameId] : [],
+            '<base>': allBases,
+            '<root>': steamRoots,
+          })
+        }
+
+        if (allowsLinux) {
+          runExpansion(pat, {
+            '<home>': [home],
+            '<xdgData>': [xdgData],
+            '<xdgConfig>': [xdgConfig],
+            '<osUserName>': [osUserName],
+            '<storeUserId>': ['*'],
+            '<storeGameId>': effectiveStoreGameId ? [effectiveStoreGameId] : [],
+            '<base>': allBases,
+            '<root>': steamRoots,
+          })
+        }
+      }
+
+      if (matchedPaths.length === 0) return null
+      return computeSyncRootAndIgnores(matchedPaths, combinedForbidden)
+    }
+
+    const scanPrefixAgainstLudusaviCatalog = (
+      prefix: LinuxWinePrefixContext,
+      storeLabel: string,
+      installPaths: string[]
+    ): number => {
+      const topFolders = collectPrefixTopFolderNames(prefix)
+      if (topFolders.size === 0) return 0
+      const folderTokens = Array.from(topFolders).filter((f) => f.length >= 3)
+      if (folderTokens.length === 0) return 0
+
+      let foundCount = 0
+      for (const g of games) {
+        // Pre-filtro ultra rápido: el juego debe mencionar alguna carpeta real del prefijo
+        let maybeMatches = false
+        for (const f of g.files) {
+          if (f.tags.length > 0 && !f.tags.includes('save')) continue
+          if (f.osList.length > 0 && !f.osList.includes('windows') && !f.osList.includes('dos')) {
+            continue
+          }
+          const patLower = f.pattern.toLowerCase().replace(/\\/g, '/')
+          for (const folder of folderTokens) {
+            if (patLower.includes(`/${folder}/`) || patLower.endsWith(`/${folder}`)) {
+              maybeMatches = true
+              break
+            }
+          }
+          if (maybeMatches) break
+        }
+        if (!maybeMatches) continue
+
+        const computed = expandAndMatchLudusaviGame(g, prefix, installPaths, null, true)
+        if (computed) {
+          const added = registerDetectedGame({
+            name: g.name,
+            searchTitle: g.name,
+            steamId: g.steamId,
+            localPath: computed.localPath,
+            ignoredPaths: computed.ignoredPaths,
+            source: 'ludusavi',
+            emulatorName: null,
+            systemName: storeLabel,
+          })
+          if (added) foundCount++
+        }
+      }
+      return foundCount
+    }
+
+    const steamInstalled = discoverInstalledSteamGamesLinux(steamRoots, osUserName)
+    const heroniteData = discoverHeroniteAndHeroicGamesLinux(home, osUserName)
+    const allInstalledLinuxGames: LinuxInstalledGame[] = [
+      ...steamInstalled,
+      ...heroniteData.games,
+    ]
+    const matchedDedicatedPrefixDriveCs = new Set<string>()
+
+    for (const instGame of allInstalledLinuxGames) {
+      const installPaths = instGame.installPath ? [instGame.installPath] : []
+      const installBasename = instGame.installPath
+        ? path.basename(instGame.installPath).toLowerCase()
+        : ''
+
+      const ludusaviGame =
+        (instGame.steamId ? bySteamId.get(instGame.steamId) : undefined) ||
+        (instGame.gogId ? byGogId.get(instGame.gogId) : undefined) ||
+        byNormName.get(normalizeGameMatchKey(instGame.name)) ||
+        (installBasename ? byInstallDir.get(installBasename) : undefined) ||
+        null
+
+      let resolved: { localPath: string; ignoredPaths: string[] } | null = null
+      let resolvedName = ludusaviGame?.name || instGame.name
+      let resolvedSteamId = ludusaviGame?.steamId || instGame.steamId
+
+      if (ludusaviGame) {
+        resolved = expandAndMatchLudusaviGame(
+          ludusaviGame,
+          instGame.prefix,
+          installPaths,
+          instGame.storeGameId,
+          true
+        )
+        // Fallback si Ludusavi etiquetó un archivo save como 'config' (ej. Tomb Raider I-III Remastered)
+        if (!resolved) {
+          resolved = expandAndMatchLudusaviGame(
+            ludusaviGame,
+            instGame.prefix,
+            installPaths,
+            instGame.storeGameId,
+            false,
+            true
+          )
+        }
+      }
+
+      // Si es un juego no-Steam sin match directo por nombre (ej. nombre renombrado en español) y tiene prefijo dedicado
+      if (!resolved && !ludusaviGame && instGame.prefix && !instGame.prefix.isShared) {
+        const catalogHits = scanPrefixAgainstLudusaviCatalog(
+          instGame.prefix,
+          instGame.storeLabel,
+          installPaths
+        )
+        if (catalogHits > 0) {
+          matchedDedicatedPrefixDriveCs.add(instGame.prefix.driveC)
+          continue
+        }
+      }
+
+      // Fallback heurístico en prefijo dedicado (igual que Deck-Seinen para juegos nuevos o fuera de Ludusavi)
+      if (!resolved && instGame.prefix && !instGame.prefix.isShared) {
+        const heuristicDir = findSaveDirInDedicatedPrefix(instGame.prefix, resolvedName)
+        if (heuristicDir) {
+          resolved = { localPath: heuristicDir, ignoredPaths: [] }
+        }
+      }
+
+      // Fallback Steam userdata o carpeta nativa Linux
+      if (!resolved && (instGame.isSteam || instGame.isLinuxNative)) {
+        const nativeOrUserdata = findSteamUserdataOrNativeSaveLinux(
+          home,
+          steamRoots,
+          instGame.steamId,
+          resolvedName
+        )
+        if (nativeOrUserdata) {
+          resolved = { localPath: nativeOrUserdata, ignoredPaths: [] }
+        }
+      }
+
+      if (resolved) {
+        if (instGame.prefix && !instGame.prefix.isShared) {
+          matchedDedicatedPrefixDriveCs.add(instGame.prefix.driveC)
+        }
+        const lowerNameAndPath = `${resolvedName} ${resolved.localPath}`.toLowerCase()
+        const isRecompOrPort =
+          /recompiled|recomp|ship of harkinian|2ship2harkinian|opengoal|sm64ex|sm64pc|render96|spaghettikart|perfectdark|devilutionx/.test(
+            lowerNameAndPath
+          )
+        registerDetectedGame({
+          name: resolvedName,
+          searchTitle: resolvedName,
+          steamId: resolvedSteamId,
+          localPath: resolved.localPath,
+          ignoredPaths: resolved.ignoredPaths,
+          source: isRecompOrPort ? 'emuatlas' : 'ludusavi',
+          emulatorName: isRecompOrPort ? 'Ports y Recompilaciones PC' : null,
+          systemName: isRecompOrPort ? 'Port / Recomp PC' : instGame.storeLabel,
+        })
+      }
+    }
+
+    // Escanear prefijos compartidos o standalone de Heronite/Heroic (ej. shared, Ubisoft Connect, EA App, etc.)
+    for (const extra of heroniteData.extraPrefixes) {
+      if (!extra.prefix.isShared && matchedDedicatedPrefixDriveCs.has(extra.prefix.driveC)) {
+        continue
+      }
+      scanPrefixAgainstLudusaviCatalog(extra.prefix, extra.label, [])
+    }
+  }
+
   for (const game of games) {
+    if (game.steamId && seenSteamIds.has(game.steamId)) continue
+    const normGameName = normalizeGameMatchKey(game.name)
+    if (normGameName && seenNormNames.has(normGameName)) continue
+
     const matchedPaths: MatchedFsItem[] = []
     for (const f of game.files) {
       if (f.osList.length > 0 && !f.osList.includes(currentOs) && !f.osList.includes('dos')) {
@@ -3784,7 +5129,7 @@ async function scanInstalledGameSavesOnPc(): Promise<DetectedGameSaveItem[]> {
           /recompiled|recomp|ship of harkinian|2ship2harkinian|opengoal|sm64ex|sm64pc|render96|spaghettikart|perfectdark|devilutionx/.test(
             lowerNameAndPath
           )
-        rawDetected.push({
+        registerDetectedGame({
           name: game.name,
           searchTitle: game.name,
           steamId: game.steamId,
@@ -3927,34 +5272,7 @@ async function findAutoSavePathsForSyncs(
     path.join(home, 'OneDrive', 'Documentos'),
   ].filter((p) => fs.existsSync(p))
 
-  const steamRoots = [
-    'C:\\Program Files (x86)\\Steam',
-    'C:\\Program Files\\Steam',
-    'D:\\Steam',
-    'D:\\SteamLibrary',
-    'E:\\SteamLibrary',
-    'F:\\SteamLibrary',
-    path.join(home, '.steam', 'steam'),
-    path.join(home, '.local', 'share', 'Steam'),
-  ].filter((p) => fs.existsSync(p))
-
-  for (const sr of [...steamRoots]) {
-    const vdf = path.join(sr, 'steamapps', 'libraryfolders.vdf')
-    if (fs.existsSync(vdf)) {
-      try {
-        const content = fs.readFileSync(vdf, 'utf-8')
-        const vdfMatches = content.matchAll(/"path"\s+"([^"]+)"/g)
-        for (const m of vdfMatches) {
-          const libPath = m[1].replace(/\\\\/g, '\\')
-          if (fs.existsSync(libPath) && !steamRoots.includes(libPath)) {
-            steamRoots.push(libPath)
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
+  const steamRoots = discoverSteamRoots(home)
 
   // 1. Escanear emuladores en esta PC (sin llamadas de red a SteamGridDB)
   const emuDetected = scanEmulatorSavesWithEmuAtlasAndEmuVault({
@@ -4073,9 +5391,181 @@ async function findAutoSavePathsForSyncs(
         return null
       }
 
+      const linuxHeroniteData =
+        process.platform === 'linux' ? discoverHeroniteAndHeroicGamesLinux(home, osUserName) : null
+      const linuxInstalledGames: LinuxInstalledGame[] =
+        process.platform === 'linux'
+          ? [
+              ...discoverInstalledSteamGamesLinux(steamRoots, osUserName),
+              ...(linuxHeroniteData?.games || []),
+            ]
+          : []
+      const linuxExtraPrefixes = linuxHeroniteData?.extraPrefixes || []
+
+      const resolvePatternInWinePrefix = (
+        pat: string,
+        prefix: LinuxWinePrefixContext,
+        installPath: string | null,
+        storeGameId: string | null,
+        requireExists: boolean
+      ): string | null => {
+        const pfxForbidden = new Set(
+          [...forbiddenRootsSet, ...getPrefixForbiddenRoots(prefix).map((p) => path.resolve(p).toLowerCase())]
+        )
+        const userDir = prefix.userDirs[0]
+        if (!userDir) return null
+        const clean = pat
+          .replace(/<home>/g, userDir)
+          .replace(/<winAppData>/g, path.join(userDir, 'AppData', 'Roaming'))
+          .replace(/<winLocalAppData>/g, path.join(userDir, 'AppData', 'Local'))
+          .replace(/<winLocalAppDataLow>/g, path.join(userDir, 'AppData', 'LocalLow'))
+          .replace(/<winDocuments>/g, path.join(userDir, 'Documents'))
+          .replace(/<winPublic>/g, prefix.winPublic)
+          .replace(/<winProgramData>/g, prefix.programData)
+          .replace(/<winDir>/g, prefix.winDir)
+          .replace(/<osUserName>/g, 'steamuser')
+          .replace(/<storeGameId>/g, storeGameId || '')
+          .replace(/<base>/g, installPath || '')
+          .replace(/<root>/g, steamRoots[0] || '')
+
+        if (clean.includes('<storeUserId>')) {
+          const before = clean.split('<storeUserId>')[0].replace(/[\\/]+$/, '')
+          if (!before || !fs.existsSync(before)) return null
+          try {
+            const subDirs = fs.readdirSync(before, { withFileTypes: true }).filter((e) => e.isDirectory())
+            for (const sub of subDirs) {
+              const expanded = clean.replace(/<storeUserId>/g, sub.name)
+              const noGlob = expanded.split('*')[0].split('?')[0].replace(/[\\/]+$/, '')
+              if (!noGlob || noGlob.includes('<')) continue
+              const resolved = path.resolve(noGlob)
+              if (pfxForbidden.has(resolved.toLowerCase())) continue
+              if (fs.existsSync(resolved)) {
+                return fs.statSync(resolved).isFile() ? path.dirname(resolved) : resolved
+              }
+            }
+          } catch {
+            // ignore
+          }
+          return null
+        }
+
+        if (clean.includes('<')) return null
+        if (!requireExists && (clean.includes('*') || clean.includes('?'))) return null
+        const noGlob = clean.split('*')[0].split('?')[0].replace(/[\\/]+$/, '')
+        if (!noGlob) return null
+        const resolved = path.resolve(noGlob)
+        if (pfxForbidden.has(resolved.toLowerCase())) return null
+        if (fs.existsSync(resolved)) {
+          try {
+            return fs.statSync(resolved).isFile() ? path.dirname(resolved) : resolved
+          } catch {
+            return null
+          }
+        }
+        if (!requireExists) {
+          const parent = path.dirname(resolved)
+          if (fs.existsSync(parent)) return resolved
+        }
+        return null
+      }
+
       for (const sync of remainingForLudusavi) {
         const syncKey = normalizeGameMatchKey(sync.name)
         const game = games.find((g) => normalizeGameMatchKey(g.name) === syncKey)
+
+        // En Linux, primero intentar detectar dentro de prefijos Proton / Heronite / Heroic instalados
+        if (process.platform === 'linux') {
+          const matchedInstalled = linuxInstalledGames.find(
+            (ig) =>
+              (game?.steamId && ig.steamId === game.steamId) ||
+              (game?.gogIds && ig.gogId && game.gogIds.includes(ig.gogId)) ||
+              normalizeGameMatchKey(ig.name) === syncKey
+          )
+
+          let linuxFoundExisting: string | null = null
+          let linuxConcreteFallback: string | null = null
+
+          if (matchedInstalled?.prefix && game) {
+            for (const f of game.files) {
+              if (f.tags.length > 0 && !f.tags.includes('save')) continue
+              if (f.osList.length > 0 && !f.osList.includes('windows') && !f.osList.includes('dos')) {
+                continue
+              }
+              if (f.pattern.includes('<registry>') || f.pattern.startsWith('HKEY_')) continue
+              const existing = resolvePatternInWinePrefix(
+                f.pattern,
+                matchedInstalled.prefix,
+                matchedInstalled.installPath,
+                matchedInstalled.storeGameId,
+                true
+              )
+              if (existing) {
+                linuxFoundExisting = existing
+                break
+              }
+              if (!linuxConcreteFallback) {
+                linuxConcreteFallback = resolvePatternInWinePrefix(
+                  f.pattern,
+                  matchedInstalled.prefix,
+                  matchedInstalled.installPath,
+                  matchedInstalled.storeGameId,
+                  false
+                )
+              }
+            }
+          }
+
+          if (!linuxFoundExisting && matchedInstalled?.prefix && !matchedInstalled.prefix.isShared) {
+            linuxFoundExisting = findSaveDirInDedicatedPrefix(matchedInstalled.prefix, sync.name)
+          }
+
+          if (!linuxFoundExisting && game) {
+            for (const extra of linuxExtraPrefixes) {
+              for (const f of game.files) {
+                if (f.tags.length > 0 && !f.tags.includes('save')) continue
+                if (f.osList.length > 0 && !f.osList.includes('windows') && !f.osList.includes('dos')) {
+                  continue
+                }
+                if (f.pattern.includes('<registry>') || f.pattern.startsWith('HKEY_')) continue
+                const existing = resolvePatternInWinePrefix(f.pattern, extra.prefix, null, null, true)
+                if (existing) {
+                  linuxFoundExisting = existing
+                  break
+                }
+              }
+              if (linuxFoundExisting) break
+            }
+          }
+
+          if (!linuxFoundExisting && matchedInstalled) {
+            linuxFoundExisting = findSteamUserdataOrNativeSaveLinux(
+              home,
+              steamRoots,
+              matchedInstalled.steamId,
+              sync.name
+            )
+          }
+
+          if (linuxFoundExisting) {
+            matches[sync.id] = {
+              syncId: sync.id,
+              localPath: linuxFoundExisting,
+              systemName: matchedInstalled?.storeLabel || 'Steam / Proton',
+              matchType: 'exact-save',
+            }
+            continue
+          }
+          if (linuxConcreteFallback) {
+            matches[sync.id] = {
+              syncId: sync.id,
+              localPath: linuxConcreteFallback,
+              systemName: matchedInstalled?.storeLabel || 'Steam / Proton',
+              matchType: 'ludusavi-path',
+            }
+            continue
+          }
+        }
+
         if (!game) continue
 
         // Primero verificar si el juego tiene carpeta de save existente o está instalado en Steam
